@@ -15,8 +15,8 @@ MAX_MBPS = {60: 24, 75: 30, 90: 32, 100: 32}
 
 # The same goggles in a USB mode DJI's PC side does not know: HaloOS starts them in its default mode (uvc,bulk,adb),
 # which DJI's own uvc modes also use, with id 0x0021 - a USB camera plus ADB. DJI's driver binds 0x0020 only, so
-# there the goggles cannot be reached. HaloOS > USB mode > "Stock USB + ADB" puts back DJI's mode (0x0020); a
-# restart of the goggles undoes it (halo_usb.sh; seen on the owner's goggles 2026-12-21: switched 12-20, rebooted).
+# there the goggles cannot be reached. HaloOS keeps 0x0021 in its "Stock USB + ADB" mode too; only HaloOS > USB mode >
+# "ADB off" puts back DJI's mode with DJI's id 0x0020 (halo_usb.sh, usb_id), and a restart of the goggles undoes it.
 VID_PID_CAMERA = "USB\\VID_2CA3&PID_0021"
 
 
