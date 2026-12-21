@@ -43,6 +43,20 @@ GREEN, AMBER, RED = "#22c55e", "#f59e0b", "#ef4444"
 FONT = "Segoe UI"
 
 
+def _goggles_address(text: str) -> str:
+    """text if it can be the goggles on a network, else "": an IPv4 address that is not this PC itself (127.x),
+    nobody (0.0.0.0) or everybody (broadcast, multicast). A 127.0.0.1 left in settings.json by a test on this PC
+    (2026-12-21) showed up in the owner's window as the goggles' address."""
+    try:
+        ip = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return ""
+    if ip.version != 4 or ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local \
+            or text.strip().endswith(".255"):
+        return ""
+    return text.strip()
+
+
 def _round_rect(c: tk.Canvas, x0, y0, x1, y1, r, **kw):
     pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r,
            x0, y0 + r, x0, y0]
@@ -279,7 +293,7 @@ class Window(tk.Tk):
         addr = tk.Frame(self.wifi_box, bg=BG)
         self._row(addr, 0)
         addr.columnconfigure(0, weight=1)
-        self.v_host = tk.StringVar(value=str(saved.get("wifi_host", "")))
+        self.v_host = tk.StringVar(value=_goggles_address(str(saved.get("wifi_host", ""))))
         # Plain copies of the two the detection thread needs. Tk is not thread-safe: reading a Tk variable from
         # another thread is a call into Tcl from outside its own thread, so the thread reads these instead and the
         # main thread keeps them in step.
@@ -512,10 +526,7 @@ class Window(tk.Tk):
                 # The goggles announce nothing over Wi-Fi, but their receiver answers: the check sends it the probe
                 # Find sends, to the one address, and Start is offered only once it has answered.
                 host = self.host_text
-                try:
-                    ok = bool(host) and ipaddress.ip_address(host).version == 4
-                except ValueError:
-                    ok = False
+                ok = bool(_goggles_address(host))
                 if not ok:
                     self._set_ready(False, t("Нужен адрес очков", "The goggles' address is needed"),
                                     t("Нажми «Найти» или впиши адрес очков в сети.",
