@@ -15,6 +15,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <qos2.h>
 
 namespace vrxg {
 
@@ -85,6 +86,7 @@ struct Link {
     }
     const int sndbuf = 4 << 20;
     setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, (const char *) &sndbuf, sizeof sndbuf);
+    qos_();
     fprintf(stderr, "vrx: sending to %s:%u as %s, listening on :%u\n", host_.c_str(), (unsigned) port_,
             codec_ == CODEC_H265 ? "H.265" : "H.264", (unsigned) (port_ + 1));
     // The real VRX waits for the goggles' HELLO before it streams. We cannot: the goggles only learn our address from
@@ -92,6 +94,27 @@ struct Link {
     // frame arrives, so ask the encoder for one now.
     g_want_key = true;
     if (listening_) std::thread([this] { listen_(); }).detach();
+  }
+
+  // The video marked as audio/video traffic for Windows' QoS (Sunshine's enable_socket_qos, platform/windows/misc.cpp):
+  // DSCP 40, which Wi-Fi carries in WMM's Video access category - the queue that gets the air before ordinary traffic,
+  // so a frame waits less behind whatever else is on the network. qwave.dll is loaded when it is there; without it, or
+  // when Windows refuses, the stream goes out unmarked as before.
+  void qos_() {
+    HMODULE qwave = LoadLibraryExA("qwave.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto create = qwave ? (decltype(&QOSCreateHandle)) (void *) GetProcAddress(qwave, "QOSCreateHandle") : nullptr;
+    auto add = qwave ? (decltype(&QOSAddSocketToFlow)) (void *) GetProcAddress(qwave, "QOSAddSocketToFlow") : nullptr;
+    QOS_VERSION v{1, 0};
+    HANDLE h = nullptr;
+    QOS_FLOWID flow = 0;
+    if (!create || !add || !create(&v, &h)) {
+      fprintf(stderr, "vrx: no QoS (qwave %s)\n", qwave ? "refused" : "missing");
+      return;
+    }
+    if (!add(h, sock_, (sockaddr *) &dst_, QOSTrafficTypeAudioVideo, QOS_NON_ADAPTIVE_FLOW, &flow))
+      fprintf(stderr, "vrx: QoS not applied (%lu)\n", GetLastError());
+    else
+      fprintf(stderr, "vrx: QoS audio/video (DSCP 40, Wi-Fi WMM video)\n");
   }
 
   // One access unit, already with its SPS/PPS (or VPS/SPS/PPS) in front where the encoder left them out.

@@ -35,10 +35,23 @@ answers a sender it was never told about.
 3. Pick the codec and press **Start**.
 
 **H.264 or H.265.** The receiver takes both, and the codec is named in every datagram, so it can be changed between
-runs with nothing to set on the goggles. H.265 carries the same picture in less of the air, which matters on a busy
-network; against that, HaloOS runs its decoder without the "disable reorder" option for H.265 (with it the picture goes
-black), so H.265 arrives a little later than H.264. Which is the better trade depends on the network, so try both: the
-journal records the bitrate actually sent, the datagram count and how long a requested key frame took.
+runs with nothing to set on the goggles. Over Wi-Fi each is set for the most picture per bit at no latency worth
+having (measured on an AMD laptop, a moving desktop at 12 Mbit/s; latency is capture to encoded frame):
+
+| Over Wi-Fi | Encoder setting | Quality (XPSNR) | Latency |
+|---|---|---|---|
+| H.264 | High profile, CABAC, preset balanced | 44.8 dB | 9.7 ms |
+| H.265 | Main, preset quality | 44.6 dB | 10.0 ms |
+| H.264 as over USB (for comparison) | constrained baseline, preset speed | 42.9 dB | 9.3 ms |
+
+On that machine the two come out level at 12 and at 20 Mbit/s, so which is better depends on the PC's encoder and the
+network: try both. One difference is on the goggles' side: HaloOS runs its decoder
+without the "disable reorder" option for H.265 (with it the picture goes black), which may hold an H.265 picture up
+to a frame longer. Our H.265 stream itself asks for no reordering (no B-frames, `sps_max_num_reorder_pics` 0).
+
+Both refresh the picture a band at a time (intra refresh), so a lost datagram heals in a fraction of a second without
+a key frame; a key frame comes only at the start and when the receiver asks for one. Video datagrams are marked as
+audio/video traffic for Windows' QoS, which Wi-Fi sends in its video priority queue.
 
 Over USB the codec choice is not offered, because DJI's transport there carries H.264.
 

@@ -40,9 +40,10 @@ class Capture:
         if not exe:
             raise RuntimeError("the capture program is missing (native\\gcast_capture.exe)")
         # a VBV of one frame (every frame at most bitrate / fps: what keeps frames within what the goggles take),
-        # the cursor in the picture, a key frame a second (the program adds intra refresh and SPS/PPS)
+        # the cursor in the picture, the picture refreshed whole once a second (the program adds intra refresh and
+        # SPS/PPS)
         args = [exe, "--width", "1920", "--height", "1080", "--fps", str(self.fps), "--bitrate", f"{self.mbps:g}",
-                "--vbv-frames", "1", "--gop", str(self.fps), "--cursor", "1", "--quality", "speed",
+                "--vbv-frames", "1", "--gop", str(self.fps), "--cursor", "1", "--quality", self._amf_quality(),
                 "--encoder", "auto", "--transport", self.transport, "--codec", self.codec]
         if self.transport == "udp":
             args += ["--host", self.host, "--port", str(self.port)]
@@ -52,6 +53,16 @@ class Capture:
         time.sleep(wait)
         if not self.alive():
             raise RuntimeError("the capture did not start: " + " | ".join(self.tail[-3:]))
+
+    def _amf_quality(self) -> str:
+        """AMD's quality preset, the one that costs no latency worth having for what it gives. Measured on this PC
+        (AMF, a moving desktop, 2026-12-21; latency = capture to encoded frame in this program, quality = XPSNR of
+        the same clip at 12 Mbit/s): H.265 quality 10.0 ms / 44.6 dB against speed 9.1 ms / 43.5 dB; H.264 High
+        balanced 9.7 ms / 44.8 dB against speed 9.3 ms / 44.6 dB, while H.264 quality costs 13.5-14 ms. Over USB the
+        stream is DJI's constrained baseline, where balanced gave 0.2 dB for 0.5 ms: speed. Other encoders ignore it."""
+        if self.transport != "udp":
+            return "speed"
+        return "quality" if self.codec == "h265" else "balanced"
 
     def _read_err(self) -> None:
         for raw in iter(self.proc.stderr.readline, b""):

@@ -9,7 +9,7 @@
 //     colour matrix (video_colorspace.cpp, BT.709 limited), straight into the encoder's own texture
 //   - the encoder's texture: libavcodec D3D11 frames with D3D11_BIND_RENDER_TARGET, pool of one (init_hwframes)
 //   - encoder options: Apollo's (video.cpp amdvce / quicksync, nvenc/nvenc_base.cpp with config.cpp's defaults), a
-//     VBV of one frame, no filler; intra refresh and a key frame every few seconds for the goggles
+//     VBV of one frame, no filler; intra refresh, and over USB a key frame every 3 s for the goggles
 // The frames go to the goggles over USB (goggles_usb.h) or over Wi-Fi (goggles_vrx.h).
 //
 // stdin: the byte 'I' asks for a key frame; closing it ends the program.
@@ -574,6 +574,7 @@ int wmain(int argc, wchar_t **argv) {
   // frame and the whole picture is new every a.gop frames; a key frame at the start, every few seconds and when the goggles need one. An
   // encoder that does not open with it is opened again with the key frame every a.gop frames.
   // open_encoder(): one encoder with its own frames, or nullptr
+  const bool h264_high = a.transport == "udp";   // H.264 profile: High over Wi-Fi, baseline for DJI's USB route
   auto open_encoder = [&](const std::string &name, bool refresh) -> AVCodecContext * {
     const AVCodec *codec = avcodec_find_encoder_by_name(name.c_str());
     if (!codec) return nullptr;
@@ -639,11 +640,29 @@ int wmain(int argc, wchar_t **argv) {
       // hevc_amf only takes where to put them (none / gop / idr).
       if (g_hevc) av_dict_set(&o, "header_insertion_mode", "gop", 0);
       else av_dict_set(&o, "header_spacing", std::to_string(a.gop).c_str(), 0);
-      if (refresh && !g_hevc)   // macroblocks coded whole per frame: the whole 1920x1088 picture (120 x 68) in a.gop frames
+      // Intra refresh: the picture coded whole a band at a time - 16x16 macroblocks in H.264 (1920x1088: 120 x 68, all
+      // of it in a.gop frames), 64x64 CTBs in H.265 (1920x1088: 30 x 17). FFmpeg 9.0.2's hevc_amf has no option for it;
+      // native/ffmpeg-patches/0001 adds "intra_refresh_ctbs" (AMF's HevcIntraRefreshCTBsNumberPerSlot). Without it
+      // H.265 had a key frame every second at one frame's size and a still page pulsed with it (the user saw it,
+      // 2026-12-21), the same as H.264 did before 0.8.25.
+      if (refresh && !g_hevc)
         av_dict_set(&o, "intra_refresh_mb", std::to_string((120 * 68 + a.gop - 1) / a.gop).c_str(), 0);
-      // H.264: the profile DJI's simulator app sends the goggles. H.265 has no baseline at all; main is the one
-      // every decoder takes, the goggles' vc8000d included.
-      av_dict_set(&o, "profile", g_hevc ? "main" : "constrained_baseline", 0);
+      // H.265 in whole rows of CTBs (Vibepollo's amf_lifecycle.h hevc_gdr_ctbs_per_slot does the same): with a part of
+      // a row per frame AMF put out one 80 KB frame at the end of the first refresh cycle and the picture smeared for
+      // ~0.4 s; with whole rows none (measured on a still page, 2026-12-21: 9 or 15 CTBs a frame - a burst at the cycle's
+      // end; 30 or 60 - none). Rows per frame so that the whole picture is new within a.gop frames: one row at 1080p
+      // (17 rows of 30), the picture refreshed every 17 frames.
+      if (refresh && g_hevc) {
+        const int ctb_w = (a.width + 63) / 64, ctb_h = (a.height + 63) / 64;
+        const int rows = (ctb_h + a.gop - 1) / a.gop;
+        av_dict_set(&o, "intra_refresh_ctbs", std::to_string(rows * ctb_w).c_str(), 0);
+      }
+      // H.264 over USB: the profile DJI's simulator app sends the goggles. Over Wi-Fi HaloOS's receiver feeds the same
+      // vc8000d hardware decoder that takes the DJI Neo's H.264, so there it is High with CABAC: measured on this
+      // PC's AMF, a moving desktop at 12 Mbit/s, XPSNR 45.5 dB against 42.9 for constrained baseline at the same size
+      // (2026-12-21). H.265 has no baseline at all; main is the one every decoder takes.
+      av_dict_set(&o, "profile", g_hevc ? "main" : h264_high ? "high" : "constrained_baseline", 0);
+      if (!g_hevc && h264_high) av_dict_set(&o, "coder", "cabac", 0);
       av_dict_set(&o, "max_au_size", std::to_string(max_frame_bytes * 8).c_str(), 0);   // in bits
     } else if (qsv) {
       // Apollo video.cpp quicksync H.264 (config.cpp: qsv preset medium)
@@ -655,7 +674,7 @@ int wmain(int argc, wchar_t **argv) {
       av_dict_set(&o, "recovery_point_sei", "0", 0);
       av_dict_set(&o, "pic_timing_sei", "0", 0);
       if (!g_hevc) av_dict_set(&o, "max_dec_frame_buffering", "1", 0);   // h264_qsv only
-      av_dict_set(&o, "profile", g_hevc ? "main" : "baseline", 0);
+      av_dict_set(&o, "profile", g_hevc ? "main" : h264_high ? "high" : "baseline", 0);
       av_dict_set(&o, "max_frame_size", std::to_string(max_frame_bytes).c_str(), 0);
       if (refresh) {
         av_dict_set(&o, "int_ref_type", "vertical", 0);
@@ -674,7 +693,7 @@ int wmain(int argc, wchar_t **argv) {
       av_dict_set(&o, "multipass", "qres", 0);
       av_dict_set(&o, "forced-idr", "1", 0);
       av_dict_set(&o, "cbr_padding", "0", 0);
-      av_dict_set(&o, "profile", g_hevc ? "main" : "baseline", 0);
+      av_dict_set(&o, "profile", g_hevc ? "main" : h264_high ? "high" : "baseline", 0);
       if (refresh) av_dict_set(&o, "intra-refresh", "1", 0);
     }
     int r = avcodec_open2(c, codec, &o);
@@ -690,11 +709,9 @@ int wmain(int argc, wchar_t **argv) {
   };
   bool enc_refresh = false;
   for (auto &name : order) {
-    // AMD's H.265 encoder has no intra refresh: FFmpeg's hevc_amf has no intra_refresh_mb, unlike h264_amf. Asking
-    // for it there would be ignored without a word and the stream would quietly go without any periodic refresh, so
-    // on that one encoder the key frame every GOP is chosen outright.
-    const bool can_refresh = a.gop > 0 && !(g_hevc && name.size() > 4
-                                            && name.compare(name.size() - 4, 4, "_amf") == 0);
+    // Every encoder opens with intra refresh first (hevc_amf through native/ffmpeg-patches/0001; tools/vrx_test.py
+    // counts the key frames, which is how a refresh that did not take shows: one a GOP instead of the first alone).
+    const bool can_refresh = a.gop > 0;
     enc = open_encoder(name, can_refresh);
     enc_refresh = enc && can_refresh;
     if (!enc && can_refresh) enc = open_encoder(name, false);   // again with a key frame every GOP
@@ -875,8 +892,13 @@ int wmain(int argc, wchar_t **argv) {
       // sent when the stream starts is lost if the goggles have not switched to the simulator picture yet, and nothing
       // else ever gave their decoder a place to start (also after the goggles are taken off or leave their menu).
       // The intra refresh above still keeps the picture from pulsing between them; this one is 1 in 180 frames.
+      // USB only. Over Wi-Fi HaloOS's fpvOS receiver asks for a key frame itself whenever it has nothing to start
+      // from (VRXC IDR, goggles_vrx.h), so a key frame by the clock buys nothing there - and it cost a visible pulse:
+      // a key frame in a VBV of one frame comes out blocky and the picture takes ~25 frames to sharpen again,
+      // measured on a still page in H.265 (2026-12-21: key frames at 0, 180, 360, 80 KB each, the whole picture
+      // smeared after each one; the user saw it as strobing).
       static int since_key = 0;
-      const bool periodic = ++since_key >= a.fps * 3;
+      const bool periodic = !g_vrx && ++since_key >= a.fps * 3;
       const bool want = g_want_key.exchange(false) || periodic;
       if (want) since_key = 0;
       auto convert = [&](ID3D11ShaderResourceView *src) {   // BGRA -> NV12 into the encoder's texture (Apollo convert())

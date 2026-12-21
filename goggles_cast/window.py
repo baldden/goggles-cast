@@ -32,7 +32,8 @@ HZ = (60, 100)            # the goggles' 60 or 100 Hz
 TRANSPORTS = ("usb", "udp")
 CODECS = ("h264", "h265")
 from .usbgoggles import MAX_MBPS   # the bitrate: always the most the goggles take over USB at the rate
-WIDTH = 340               # the window, in screen points at 100 % scaling
+WIDTH = 290               # the window, in screen points at 100 % scaling: compact, so it fits any screen
+CAPTION = 64              # the caption column
 
 # colours: one dark theme, one accent
 BG, CARD, CHIP, LINE = "#0f1115", "#181b21", "#22262e", "#2c313b"
@@ -52,12 +53,12 @@ class Segmented(tk.Frame):
     """A row of choices, the chosen one filled with the accent colour."""
 
     def __init__(self, parent, app: "SimpleApp", options: list[tuple[object, str]], var: tk.Variable, command=None):
-        super().__init__(parent, bg=CHIP, padx=app.px(3), pady=app.px(3))
+        super().__init__(parent, bg=CHIP, padx=app.px(2), pady=app.px(2))
         self.var, self.command, self.enabled = var, command, True
         self.off: set = set()   # values this PC cannot give
         self.items: list[tuple[object, tk.Label]] = []
         for i, (value, label) in enumerate(options):
-            lb = tk.Label(self, text=label, bg=CHIP, fg=MUTED, font=(FONT, app.f(10)), pady=app.px(5), cursor="hand2")
+            lb = tk.Label(self, text=label, bg=CHIP, fg=MUTED, font=(FONT, app.f(9)), pady=app.px(2), cursor="hand2")
             lb.grid(row=0, column=i, sticky="nsew")
             self.columnconfigure(i, weight=1, uniform="seg")
             lb.bind("<Button-1>", lambda e, v=value: self._pick(v))
@@ -96,8 +97,8 @@ class BigButton(tk.Canvas):
     """The Start / Stop button: rounded, filled, with hover."""
 
     def __init__(self, parent, app: "SimpleApp", command):
-        self.h = app.px(50)
-        super().__init__(parent, height=self.h, bg=BG, highlightthickness=0, bd=0, cursor="hand2")
+        self.h = app.px(36)
+        super().__init__(parent, width=1, height=self.h, bg=BG, highlightthickness=0, bd=0, cursor="hand2")
         self.app, self.command = app, command
         self.text, self.kind, self.hover = "", "go", False   # kind: go, stop, off
         self.bind("<Configure>", lambda e: self.draw())
@@ -121,9 +122,9 @@ class BigButton(tk.Canvas):
             return
         fill = {"go": ACCENT_HI if self.hover else ACCENT, "stop": "#f26464" if self.hover else RED,
                 "off": CHIP}[self.kind]
-        _round_rect(self, 1, 1, w - 1, self.h - 1, self.app.px(12), fill=fill, outline=fill)
+        _round_rect(self, 1, 1, w - 1, self.h - 1, self.app.px(9), fill=fill, outline=fill)
         self.create_text(w / 2, self.h / 2, text=self.text, fill="white" if self.kind != "off" else DIM,
-                         font=(FONT, self.app.f(13), "bold"))
+                         font=(FONT, self.app.f(11), "bold"))
 
 
 def _monitor_dpi(x: int, y: int) -> float | None:
@@ -202,43 +203,45 @@ class Window(tk.Tk):
         except (OSError, ValueError):
             pass
         self.saved = saved
-        pad = self.px(16)
-        root = tk.Frame(self, bg=BG, width=self.px(WIDTH), padx=pad, pady=self.px(14))
+        pad = self.px(12)
+        root = tk.Frame(self, bg=BG, padx=pad, pady=self.px(10))
         root.pack(fill="both", expand=True)
-        root.columnconfigure(0, weight=1, minsize=self.px(WIDTH) - 2 * pad)
+        # two columns: a short caption on the left, its control on the right, one row per setting
+        root.columnconfigure(0, minsize=self.px(CAPTION))
+        root.columnconfigure(1, weight=1, minsize=self.px(WIDTH) - 2 * pad - self.px(CAPTION))
         self.root_frame = root
+        wrap_all = self.px(WIDTH) - 2 * pad
 
         # header: name, language
         head = tk.Frame(root, bg=BG)
-        head.grid(row=0, column=0, sticky="ew")
-        tk.Label(head, text="Goggles Cast", bg=BG, fg=TEXT, font=(FONT, 15, "bold")).pack(side="left")
-        self.btn_lang = self._link(head, {"ru": "RU", "en": "EN"}.get(i18n.lang(), "EN"), self._lang_changed, size=10)
+        head.grid(row=0, column=0, columnspan=2, sticky="ew")
+        tk.Label(head, text="Goggles Cast", bg=BG, fg=TEXT, font=(FONT, 12, "bold")).pack(side="left")
+        self.btn_lang = self._link(head, {"ru": "RU", "en": "EN"}.get(i18n.lang(), "EN"), self._lang_changed, size=9)
         self.btn_lang.pack(side="right")
 
         # status card: a coloured dot, what is going on, what to do
-        card = tk.Frame(root, bg=CARD, padx=self.px(14), pady=self.px(12))
-        card.grid(row=1, column=0, sticky="ew", pady=(self.px(14), self.px(14)))
+        card = tk.Frame(root, bg=CARD, padx=self.px(10), pady=self.px(8))
+        card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(self.px(8), self.px(4)))
         card.columnconfigure(1, weight=1)
-        d = self.px(10)
+        d = self.px(8)
         self.dot = tk.Canvas(card, width=d, height=d, bg=CARD, highlightthickness=0, bd=0)
-        self.dot.grid(row=0, column=0, sticky="w", padx=(0, self.px(10)))
+        self.dot.grid(row=0, column=0, sticky="w", padx=(0, self.px(8)))
         self.dot_id = self.dot.create_oval(0, 0, d - 1, d - 1, fill=MUTED, outline="")
-        wrap = self.px(WIDTH) - 2 * pad - 2 * self.px(14) - d - self.px(10)
+        wrap = wrap_all - 2 * self.px(10) - d - self.px(8)
         self.lbl_title = tk.Label(card, text=t("Ищу очки…", "Looking for the goggles…"), bg=CARD, fg=TEXT,
-                                  font=(FONT, 12, "bold"), anchor="w", justify="left", wraplength=wrap)
+                                  font=(FONT, 10, "bold"), anchor="w", justify="left", wraplength=wrap)
         self.lbl_title.grid(row=0, column=1, sticky="w")
-        self.lbl_sub = tk.Label(card, text="", bg=CARD, fg=MUTED, font=(FONT, 10), anchor="w", justify="left",
+        self.lbl_sub = tk.Label(card, text="", bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
                                 wraplength=wrap)
-        self.lbl_sub.grid(row=1, column=1, sticky="w", pady=(self.px(3), 0))
+        self.lbl_sub.grid(row=1, column=1, sticky="w")
 
-        wrap_all = self.px(WIDTH) - 2 * pad
         row = 2
         self.v_hz = tk.IntVar(value=saved.get("hz") if saved.get("hz") in HZ else 60)
-        self._caption(root, t("Частота очков", "Goggles' refresh rate"), row)
+        self._caption(root, t("Частота", "Rate"), row)
         self.seg_hz = Segmented(root, self, [(v, f"{v} {t('Гц', 'Hz')}") for v in HZ], self.v_hz, self._hz_changed)
-        self.seg_hz.grid(row=row + 1, column=0, sticky="ew")
-        self.lbl_hz = tk.Label(root, bg=BG, fg=AMBER, font=(FONT, 9), anchor="w", justify="left", wraplength=wrap_all)
-        self.lbl_hz.grid(row=row + 2, column=0, sticky="w", pady=(self.px(4), 0))
+        self._row(self.seg_hz, row)
+        self.lbl_hz = tk.Label(root, bg=BG, fg=AMBER, font=(FONT, 8), anchor="w", justify="left", wraplength=wrap_all)
+        self.lbl_hz.grid(row=row + 1, column=0, columnspan=2, sticky="w")
         # the main monitor itself goes to 1920x1080 at the rate: only rates it has
         self.seg_hz.off = {hz for hz in HZ if not display.has_mode(1920, 1080, hz)}
         if self.seg_hz.off:
@@ -249,21 +252,23 @@ class Window(tk.Tk):
             self.seg_hz.refresh()
         if not self.lbl_hz.cget("text"):
             self.lbl_hz.grid_remove()
-        row += 3
+        row += 2
 
         # where to send: DJI's USB route or HaloOS's over Wi-Fi, each with its own needs on the goggles
         self.v_tx = tk.StringVar(value=saved.get("transport") if saved.get("transport") in TRANSPORTS else "usb")
         self.transport = self.v_tx.get()
-        self._caption(root, t("Куда отправлять", "Where to send"), row)
+        self._caption(root, t("Куда", "Route"), row)
         self.seg_tx = Segmented(root, self, [("usb", "USB"), ("udp", "Wi-Fi")], self.v_tx, self._transport_changed)
-        self.seg_tx.grid(row=row + 1, column=0, sticky="ew")
+        self._row(self.seg_tx, row)
+        row += 1
         # everything the Wi-Fi route needs, in one frame so it can be hidden whole when the route is USB
         self.wifi_box = tk.Frame(root, bg=BG)
-        self.wifi_box.grid(row=row + 2, column=0, sticky="ew")
-        self.wifi_box.columnconfigure(0, weight=1)
-        self._caption(self.wifi_box, t("Адрес очков в сети", "The goggles' address on the network"), 0)
+        self.wifi_box.grid(row=row, column=0, columnspan=2, sticky="ew")
+        self.wifi_box.columnconfigure(0, minsize=self.px(CAPTION))
+        self.wifi_box.columnconfigure(1, weight=1)
+        self._caption(self.wifi_box, t("Адрес", "Address"), 0)
         addr = tk.Frame(self.wifi_box, bg=BG)
-        addr.grid(row=1, column=0, sticky="ew")
+        self._row(addr, 0)
         addr.columnconfigure(0, weight=1)
         self.v_host = tk.StringVar(value=str(saved.get("wifi_host", "")))
         # Plain copies of the two the detection thread needs. Tk is not thread-safe: reading a Tk variable from
@@ -271,43 +276,32 @@ class Window(tk.Tk):
         # main thread keeps them in step.
         self.host_text = self.v_host.get().strip()
         self.ent_host = tk.Entry(addr, textvariable=self.v_host, bg=CHIP, fg=TEXT, insertbackground=TEXT,
-                                 relief="flat", font=(FONT, self.f(10)), highlightthickness=0, bd=self.px(6))
+                                 relief="flat", font=(FONT, 9), highlightthickness=0, bd=self.px(4), width=1)
         self.ent_host.grid(row=0, column=0, sticky="ew")
         self.v_host.trace_add("write", lambda *_: self._host_changed())
-        self.btn_find = self._link(addr, t("Найти", "Find"), self._find_goggles, size=10)
-        self.btn_find.grid(row=0, column=1, sticky="e", padx=(self.px(10), 0))
-        self._caption(self.wifi_box, t("Кодек", "Codec"), 2)
+        self.btn_find = self._link(addr, t("Найти", "Find"), self._find_goggles, size=9)
+        self.btn_find.grid(row=0, column=1, sticky="e", padx=(self.px(8), 0))
+        self._caption(self.wifi_box, t("Кодек", "Codec"), 1)
         self.v_codec = tk.StringVar(value=saved.get("codec") if saved.get("codec") in CODECS else "h264")
         self.seg_codec = Segmented(self.wifi_box, self, [("h264", "H.264"), ("h265", "H.265")], self.v_codec,
                                    self._save)
-        self.seg_codec.grid(row=3, column=0, sticky="ew")
-        tk.Label(self.wifi_box, text=t("H.265 грузит канал меньше при той же картинке, но декодер очков добавляет "
-                                       "задержку: сравни оба.",
-                                       "H.265 needs less of the air for the same picture, but the goggles' decoder "
-                                       "adds latency with it: try both."),
-                 bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", justify="left", wraplength=wrap_all
-                 ).grid(row=4, column=0, sticky="w", pady=(self.px(4), 0))
-        row += 3
+        self._row(self.seg_codec, 1)
+        row += 1
 
-        self._caption(root, t("Монитор ПК", "PC monitor"), row)
-        tk.Label(root, text=t("На время стрима переключается на 1920×1080 и частоту очков, после «Стоп» возвращается.",
-                              "Switches to 1920x1080 at the goggles' rate for the stream, back at Stop."),
-                 bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", justify="left", wraplength=wrap_all
-                 ).grid(row=row + 1, column=0, sticky="w")
-        row += 2
-        self.lbl_bitrate = tk.Label(root, bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
+        # one line for what Start will do: the monitor's mode for the stream and the bitrate
+        self.lbl_bitrate = tk.Label(root, bg=BG, fg=MUTED, font=(FONT, 8), anchor="w", justify="left",
                                     wraplength=wrap_all)
-        self.lbl_bitrate.grid(row=row, column=0, sticky="w", pady=(self.px(10), 0))
+        self.lbl_bitrate.grid(row=row, column=0, columnspan=2, sticky="w", pady=(self.px(6), 0))
         self._relabel_bitrate()
         row += 1
         self.btn = BigButton(root, self, self._toggle)
-        self.btn.grid(row=row, column=0, sticky="ew", pady=(self.px(16), 0))
+        self.btn.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(self.px(8), 0))
         self.btn.set(t("Старт", "Start"), "off")
         foot = tk.Frame(root, bg=BG)
-        foot.grid(row=row + 1, column=0, sticky="ew", pady=(self.px(8), 0))
-        tk.Label(foot, text=t("Ctrl+Alt+End — стоп", "Ctrl+Alt+End stops it"), bg=BG, fg=DIM, font=(FONT, 9)
+        foot.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(self.px(4), 0))
+        tk.Label(foot, text=t("Ctrl+Alt+End — стоп", "Ctrl+Alt+End stops it"), bg=BG, fg=DIM, font=(FONT, 8)
                  ).pack(side="left")
-        self._link(foot, t("Сообщить о проблеме", "Report a problem"), self._report, size=9).pack(side="right")
+        self._link(foot, t("Сообщить о проблеме", "Report a problem"), self._report, size=8).pack(side="right")
         self._apply_transport()
 
     def _bitrate(self) -> float:
@@ -317,16 +311,12 @@ class Window(tk.Tk):
         return float(MAX_MBPS.get(int(self.v_hz.get()), MAX_MBPS[60]))
 
     def _relabel_bitrate(self) -> None:
-        if self.v_tx.get() == "udp":
-            self.lbl_bitrate.configure(
-                text=t(f"Битрейт {self._bitrate():g} Мбит/с — по Wi-Fi потолка USB нет; поменять можно в settings.json "
-                       f"(\"wifi_mbps\").",
-                       f"Bitrate {self._bitrate():g} Mbit/s; Wi-Fi has no USB ceiling. Change it in settings.json "
-                       f"(\"wifi_mbps\")."))
-        else:
-            self.lbl_bitrate.configure(
-                text=t(f"Битрейт {self._bitrate():g} Мбит/с — максимум, который очки берут по USB",
-                       f"Bitrate {self._bitrate():g} Mbit/s, the most the goggles take over USB"))
+        """What Start does, in one line: the PC's monitor for the stream and the bitrate (where it comes from is in
+        _bitrate: the USB ceiling, or settings.json "wifi_mbps" over Wi-Fi)."""
+        hz = int(self.v_hz.get())
+        self.lbl_bitrate.configure(
+            text=t(f"Монитор на 1920×1080 {hz} Гц до «Стоп» · {self._bitrate():g} Мбит/с",
+                   f"Monitor at 1920x1080 {hz} Hz until Stop · {self._bitrate():g} Mbit/s"))
 
     def _hz_changed(self) -> None:
         self._relabel_bitrate()
@@ -360,8 +350,10 @@ class Window(tk.Tk):
         self.btn_find.configure(text=t("Ищу…", "Looking…"))
         self.log("Searching the network for the goggles")
 
+        codec = self.v_codec.get()
+
         def work() -> None:
-            found = wifigoggles.discover()
+            found = wifigoggles.discover(codec)
             def done() -> None:
                 self.btn_find.configure(text=t("Найти", "Find"))
                 if found:
@@ -380,8 +372,12 @@ class Window(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _caption(self, parent, text: str, row: int) -> None:
-        tk.Label(parent, text=text, bg=BG, fg=MUTED, font=(FONT, 9, "bold"), anchor="w"
-                 ).grid(row=row, column=0, sticky="w", pady=(self.px(10), self.px(4)))
+        tk.Label(parent, text=text, bg=BG, fg=MUTED, font=(FONT, 9), anchor="w"
+                 ).grid(row=row, column=0, sticky="w", pady=(self.px(5), 0))
+
+    def _row(self, widget: tk.Widget, row: int) -> None:
+        """A setting's control, right of its caption."""
+        widget.grid(row=row, column=1, sticky="ew", pady=(self.px(5), 0))
 
     def _link(self, parent, text: str, command, size: int = 10) -> tk.Label:
         lb = tk.Label(parent, text=text, bg=BG, fg=MUTED, font=(FONT, size), cursor="hand2")

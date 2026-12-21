@@ -24,9 +24,14 @@ MAGIC_CTRL = b"VRXC"
 HDR = 24
 
 
-def _probe(codec: int = 1) -> bytes:
-    """A VRX1 header with no payload: first and last fragment of frame 0, nothing to decode."""
-    return struct.pack("<4sHBBIIQ", MAGIC_VIDEO, HDR, codec, 2 | 4, 0, 0, 0)
+CODEC_IDS = {"h264": 1, "h265": 2}   # the header's codec byte, as goggles_vrx.h writes it
+
+
+def _probe(codec: str = "h265") -> bytes:
+    """A VRX1 header with no payload: first and last fragment of frame 0, nothing to decode. The codec byte still
+    counts: mdc_inject records it (fpvos_codec) and halo_fpvos.sh rebuilds the decoder when it changes, so the probe
+    carries the codec the stream will use, not a fixed one."""
+    return struct.pack("<4sHBBIIQ", MAGIC_VIDEO, HDR, CODEC_IDS[codec], 2 | 4, 0, 0, 0)
 
 
 def local_ipv4() -> list[str]:
@@ -62,8 +67,9 @@ def local_ipv4() -> list[str]:
     return keep
 
 
-def discover(port: int = PORT, timeout: float = 2.0) -> list[str]:
-    """Addresses on this PC's networks that answer the fpvOS receiver's control protocol."""
+def discover(codec: str = "h265", port: int = PORT, timeout: float = 2.0) -> list[str]:
+    """Addresses on this PC's networks that answer the fpvOS receiver's control protocol. codec: "h264" or "h265",
+    the one the stream will be sent in (see _probe)."""
     answered: list[str] = []
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -72,7 +78,7 @@ def discover(port: int = PORT, timeout: float = 2.0) -> list[str]:
     except OSError:
         return answered   # the port is taken, most likely by a stream of ours already running
     sock.settimeout(0.2)
-    probe = _probe()
+    probe = _probe(codec)
     done = threading.Event()
 
     def listen() -> None:
@@ -80,6 +86,14 @@ def discover(port: int = PORT, timeout: float = 2.0) -> list[str]:
             try:
                 data, addr = sock.recvfrom(64)
             except socket.timeout:
+                continue
+            except ConnectionResetError:
+                # Windows hands a UDP socket the ICMP port-unreachable of an earlier sendto as an error on the next
+                # call on it, and probing a whole /24 reaches every live host that has nothing on 5700. In practice
+                # the sweep's own sendto calls take those reports (they ignore OSError) and the listener never sees
+                # one - measured on a network with 28 live hosts. Read past them all the same: ConnectionResetError
+                # is an OSError, so one arriving here would end the search silently, and there is no
+                # socket.SIO_UDP_CONNRESET in Python to switch the reports off with.
                 continue
             except OSError:
                 return
