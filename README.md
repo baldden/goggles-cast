@@ -20,8 +20,8 @@ For the stream the main monitor switches to 1920x1080 at the goggles' refresh ra
 4. Start Goggles Cast. The window shows "Goggles connected".
 
    **Goggles running HaloOS** start in HaloOS's own USB mode, in which the PC sees them as a USB camera and cannot
-   reach them; the window then says "The goggles are in USB camera mode". Switch it on the goggles: **HaloOS › USB
-   mode › ADB off** (DJI's own USB mode). The switch lasts until the goggles restart.
+   reach them; the window then says "The goggles are in USB camera mode". Switch it on the goggles: **Settings ›
+   HaloOS › USB mode › ADB off (until a restart)** (DJI's own USB mode). The switch lasts until the goggles restart.
 5. Pick the refresh rate (60 / 100 Hz), then press **Start**. To stop, press **Stop** or **Ctrl+Alt+End** from any program.
 
 The bitrate is set by itself to the most the goggles take over USB: 24 Mbit/s at 60 Hz, 32 Mbit/s at 100 Hz. A log is written to `stats\journal.txt` next to the program. If something does not work, press **Report a problem** in the window, write a line about what you see and press Send: the log goes to the developer (without your Windows user name), no account needed.
@@ -33,8 +33,8 @@ of DJI's own. What receives over the network is HaloOS's fpvOS receiver, so this
 HaloOS. Nothing on them has to be changed or installed for it: the receiver already listens on every interface, and it
 answers a sender it was never told about.
 
-1. On the goggles, once: **HaloOS › Network › WiFi networks**, pick the PC's network and type its password.
-2. **HaloOS › Network › WiFi**: on.
+1. On the goggles, once: **Settings › HaloOS › Network › WiFi networks**, pick the PC's network and type its password.
+2. **Settings › HaloOS › Network › WiFi**: on.
 3. Pick **fpvOS** in the aircraft list. That is what starts the receiver.
 4. In Goggles Cast pick **Wi-Fi** under "Route", then press **Find** (or type the goggles' address). Goggles Cast asks
    the goggles every few seconds whether they are there; **Start** is offered once they answer.

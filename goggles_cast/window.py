@@ -537,10 +537,10 @@ class Window(tk.Tk):
             elif self.session is None:
                 if not usbgoggles.present() and usbgoggles.camera_mode():
                     self._set_ready(False, t("Очки в режиме USB-камеры", "The goggles are in USB camera mode"),
-                                    t("В этом режиме ПК их не видит. На очках с HaloOS: HaloOS › USB mode › ADB "
-                                      "off. После перезагрузки очков — снова.",
-                                      "The PC cannot reach them in it. On goggles running HaloOS: HaloOS > USB mode > "
-                                      "ADB off. Again after the goggles restart."), AMBER)
+                                    t("В этом режиме ПК их не видит. На очках с HaloOS: Settings › HaloOS › USB mode › "
+                                      "ADB off (until a restart). После перезагрузки очков — снова.",
+                                      "The PC cannot reach them in it. On goggles running HaloOS: Settings > HaloOS > USB "
+                                      "mode > ADB off (until a restart). Again after the goggles restart."), AMBER)
                 elif not usbgoggles.present():
                     self._set_ready(False, t("Очки не подключены", "Goggles not connected"),
                                     t("Подключи очки к ПК кабелем USB-A → USB-C и включи их.",
@@ -561,13 +561,13 @@ class Window(tk.Tk):
     def _wifi_steps(self) -> str:
         """What the Wi-Fi route needs on the goggles, as steps: the menus are HaloOS's (halo_os.so's own strings)."""
         return t("На очках с HaloOS:\n"
-                 "1. Один раз: HaloOS › Network › WiFi networks — сеть этого ПК и пароль.\n"
-                 "2. HaloOS › Network › WiFi — включить.\n"
+                 "1. Один раз: Settings › HaloOS › Network › WiFi networks — сеть этого ПК и пароль.\n"
+                 "2. Settings › HaloOS › Network › WiFi — включить.\n"
                  "3. В списке аппаратов выбрать fpvOS.\n"
                  "Экран DJI «Wireless streaming» выключает Wi-Fi очков: после него снова шаг 2.",
                  "On goggles running HaloOS:\n"
-                 "1. Once: HaloOS > Network > WiFi networks - this PC's network and its password.\n"
-                 "2. HaloOS > Network > WiFi - on.\n"
+                 "1. Once: Settings > HaloOS > Network > WiFi networks - this PC's network and its password.\n"
+                 "2. Settings > HaloOS > Network > WiFi - on.\n"
                  "3. Pick fpvOS in the aircraft list.\n"
                  "DJI's \"Wireless streaming\" screen turns the goggles' Wi-Fi off: step 2 again after it.")
 
