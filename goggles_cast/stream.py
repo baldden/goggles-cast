@@ -1,18 +1,19 @@
 """One stream: the main monitor at the goggles' 1920x1080 and refresh rate (the GPU capture follows the monitor's own
-refresh, so it must run at exactly the goggles' rate), the capture program sending to the goggles, everything back at
-stop().
+refresh, so it must run at exactly the goggles' rate), the capture program sending to the goggles over USB or over
+Wi-Fi, everything back at stop().
 
 While it runs, a watcher (once a second):
 - starts the capture again when it ends by itself (exit code 3: Windows took the screen away, after a mode change, a
   full-screen game, the UAC prompt; 1.0.0 left it stopped and the goggles black);
-- steps the bitrate down when frames still come out too big for the goggles (they are dropped, not sent);
+- steps the bitrate down when frames still come out too big for the goggles (they are dropped, not sent); only on
+  the USB route, where an over-large frame is what freezes them - over Wi-Fi no size breaks anything;
 - writes what goes to the goggles into the journal every 5 seconds."""
 from __future__ import annotations
 
 import threading
 import time
 
-from . import display, usbgoggles
+from . import display, usbgoggles, wifigoggles
 from .capture import Capture
 from .i18n import t
 
@@ -23,9 +24,12 @@ SUMMARY_EVERY = 5.0
 
 
 class Stream:
-    def __init__(self, hz: int, log=print):
+    def __init__(self, hz: int, log=print, transport: str = "usb", host: str = "", codec: str = "h264",
+                 mbps: float | None = None):
         self.hz, self.log = hz, log
-        self.link = usbgoggles.LinkState()
+        self.transport, self.host, self.codec = transport, host, codec
+        self.mbps_wanted = mbps
+        self.link = usbgoggles.LinkState() if transport == "usb" else wifigoggles.LinkState()
         self.capture: Capture | None = None
         self.switched = False
         self.note = ""     # shown in the window when the monitor could not give what was chosen
@@ -53,7 +57,12 @@ class Stream:
                           f"The monitor cannot do 1920x1080: taking the screen as it is ({w}x{h}, {hz} Hz).")
         if self.note:
             self.log(self.note)
-        self.mbps = usbgoggles.max_bitrate(self.hz)
+        if self.mbps_wanted:
+            self.mbps = float(self.mbps_wanted)
+        elif self.transport == "usb":
+            self.mbps = usbgoggles.max_bitrate(self.hz)
+        else:
+            self.mbps = wifigoggles.max_bitrate(self.hz)
         try:
             self._launch()
         except Exception:
@@ -70,11 +79,14 @@ class Stream:
         time.sleep(0.5)
 
     def _launch(self) -> None:
-        cap = Capture(self.hz, self.mbps, self.link.on_line, self.log)
+        cap = Capture(self.hz, self.mbps, self.link.on_line, self.log, transport=self.transport, host=self.host,
+                      port=wifigoggles.PORT, codec=self.codec)
         cap.start()
         with self._lock:
             self.capture = cap
-        self.log(f"Streaming {self.hz} Hz, {self.mbps:g} Mbit/s, encoder {cap.encoder or '?'}")
+        where = "USB" if self.transport == "usb" else f"Wi-Fi {self.host}:{wifigoggles.PORT}"
+        self.log(f"Streaming {self.hz} Hz, {self.mbps:g} Mbit/s, {self.codec}, {where}, "
+                 f"encoder {cap.encoder or '?'}")
 
     def _watch(self) -> None:
         restarts: list[float] = []
@@ -108,12 +120,13 @@ class Stream:
             if at == seen:
                 continue   # no new second yet
             seen = at
-            s_sent, s_over = int(st.get("usb_sent", 0) or 0), int(st.get("usb_oversize", 0) or 0)
+            s_sent, s_over = int(st.get("sent", 0) or 0), int(st.get("oversize", 0) or 0)
             sent += s_sent
             oversize += s_over
             biggest = max(biggest, int(st.get("max_frame", 0) or 0))
             oversize_run = oversize_run + 1 if s_over else 0
-            if oversize_run >= OVERSIZE_SECONDS and self.mbps - STEP_MBPS >= MIN_MBPS:
+            if (self.transport == "usb" and oversize_run >= OVERSIZE_SECONDS
+                    and self.mbps - STEP_MBPS >= MIN_MBPS):
                 self.mbps -= STEP_MBPS
                 oversize_run = 0
                 self.log(f"Frames too big for the goggles for {OVERSIZE_SECONDS} s: bitrate down to {self.mbps:g} Mbit/s")
@@ -135,12 +148,12 @@ class Stream:
         """Frames reach the goggles now (the last second's count, not only the link's state)."""
         cap = self.capture
         return bool(cap and cap.alive() and cap.stat_at > time.time() - 2.5
-                    and int(cap.stat.get("usb_sent", 0) or 0) > 0)
+                    and int(cap.stat.get("sent", 0) or 0) > 0)
 
     def dropping(self) -> bool:
         """Frames are made but dropped as too big for the goggles."""
         cap = self.capture
-        return bool(cap and cap.stat_at > time.time() - 2.5 and int(cap.stat.get("usb_oversize", 0) or 0) > 0)
+        return bool(cap and cap.stat_at > time.time() - 2.5 and int(cap.stat.get("oversize", 0) or 0) > 0)
 
     def alive(self) -> bool:
         return not self.failed and self.capture is not None

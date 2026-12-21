@@ -1,10 +1,16 @@
-"""Goggles Cast's window: whether the goggles are on USB, the refresh rate, Start / Stop, and what the stream does,
-in words. For the stream the main monitor goes to the goggles' 1920x1080 at their rate and comes back at Stop.
+"""Goggles Cast's window: where to send (USB or Wi-Fi), the refresh rate, the codec, Start / Stop, and what the
+stream does, in words. For the stream the main monitor goes to the goggles' 1920x1080 at their rate and comes back at
+Stop.
+
+The two routes need different things of the goggles: over USB they must be in DJI Virtual Flight, over Wi-Fi they must
+be running HaloOS with fpvOS picked in the aircraft list (see wifigoggles.py). So the status card, the search for the
+goggles and the codec choice all follow the route.
 The journal: stats\\journal.txt next to the program.
 """
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import json
 import os
 import queue
@@ -13,7 +19,7 @@ import time
 import tkinter as tk
 from tkinter import font as tkfont
 
-from . import app_dir, display, i18n, report, usbgoggles
+from . import app_dir, display, i18n, report, usbgoggles, wifigoggles
 from .capture import exe_path
 from .i18n import t
 from .stream import Stream
@@ -23,6 +29,8 @@ i18n.load()
 STATE_FILE = os.path.join(app_dir(), "settings.json")
 
 HZ = (60, 100)            # the goggles' 60 or 100 Hz
+TRANSPORTS = ("usb", "udp")
+CODECS = ("h264", "h265")
 from .usbgoggles import MAX_MBPS   # the bitrate: always the most the goggles take over USB at the rate
 WIDTH = 340               # the window, in screen points at 100 % scaling
 
@@ -242,6 +250,45 @@ class Window(tk.Tk):
         if not self.lbl_hz.cget("text"):
             self.lbl_hz.grid_remove()
         row += 3
+
+        # where to send: DJI's USB route or HaloOS's over Wi-Fi, each with its own needs on the goggles
+        self.v_tx = tk.StringVar(value=saved.get("transport") if saved.get("transport") in TRANSPORTS else "usb")
+        self.transport = self.v_tx.get()
+        self._caption(root, t("Куда отправлять", "Where to send"), row)
+        self.seg_tx = Segmented(root, self, [("usb", "USB"), ("udp", "Wi-Fi")], self.v_tx, self._transport_changed)
+        self.seg_tx.grid(row=row + 1, column=0, sticky="ew")
+        # everything the Wi-Fi route needs, in one frame so it can be hidden whole when the route is USB
+        self.wifi_box = tk.Frame(root, bg=BG)
+        self.wifi_box.grid(row=row + 2, column=0, sticky="ew")
+        self.wifi_box.columnconfigure(0, weight=1)
+        self._caption(self.wifi_box, t("Адрес очков в сети", "The goggles' address on the network"), 0)
+        addr = tk.Frame(self.wifi_box, bg=BG)
+        addr.grid(row=1, column=0, sticky="ew")
+        addr.columnconfigure(0, weight=1)
+        self.v_host = tk.StringVar(value=str(saved.get("wifi_host", "")))
+        # Plain copies of the two the detection thread needs. Tk is not thread-safe: reading a Tk variable from
+        # another thread is a call into Tcl from outside its own thread, so the thread reads these instead and the
+        # main thread keeps them in step.
+        self.host_text = self.v_host.get().strip()
+        self.ent_host = tk.Entry(addr, textvariable=self.v_host, bg=CHIP, fg=TEXT, insertbackground=TEXT,
+                                 relief="flat", font=(FONT, self.f(10)), highlightthickness=0, bd=self.px(6))
+        self.ent_host.grid(row=0, column=0, sticky="ew")
+        self.v_host.trace_add("write", lambda *_: self._host_changed())
+        self.btn_find = self._link(addr, t("Найти", "Find"), self._find_goggles, size=10)
+        self.btn_find.grid(row=0, column=1, sticky="e", padx=(self.px(10), 0))
+        self._caption(self.wifi_box, t("Кодек", "Codec"), 2)
+        self.v_codec = tk.StringVar(value=saved.get("codec") if saved.get("codec") in CODECS else "h264")
+        self.seg_codec = Segmented(self.wifi_box, self, [("h264", "H.264"), ("h265", "H.265")], self.v_codec,
+                                   self._save)
+        self.seg_codec.grid(row=3, column=0, sticky="ew")
+        tk.Label(self.wifi_box, text=t("H.265 грузит канал меньше при той же картинке, но декодер очков добавляет "
+                                       "задержку: сравни оба.",
+                                       "H.265 needs less of the air for the same picture, but the goggles' decoder "
+                                       "adds latency with it: try both."),
+                 bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", justify="left", wraplength=wrap_all
+                 ).grid(row=4, column=0, sticky="w", pady=(self.px(4), 0))
+        row += 3
+
         self._caption(root, t("Монитор ПК", "PC monitor"), row)
         tk.Label(root, text=t("На время стрима переключается на 1920×1080 и частоту очков, после «Стоп» возвращается.",
                               "Switches to 1920x1080 at the goggles' rate for the stream, back at Stop."),
@@ -261,17 +308,76 @@ class Window(tk.Tk):
         tk.Label(foot, text=t("Ctrl+Alt+End — стоп", "Ctrl+Alt+End stops it"), bg=BG, fg=DIM, font=(FONT, 9)
                  ).pack(side="left")
         self._link(foot, t("Сообщить о проблеме", "Report a problem"), self._report, size=9).pack(side="right")
+        self._apply_transport()
 
-    def _bitrate(self) -> int:
-        return int(MAX_MBPS.get(int(self.v_hz.get()), MAX_MBPS[60]))
+    def _bitrate(self) -> float:
+        """What the stream will run at: the USB ceiling, or the Wi-Fi default (settings.json "wifi_mbps" overrides)."""
+        if self.v_tx.get() == "udp":
+            return float(self.saved.get("wifi_mbps") or wifigoggles.DEFAULT_MBPS)
+        return float(MAX_MBPS.get(int(self.v_hz.get()), MAX_MBPS[60]))
 
     def _relabel_bitrate(self) -> None:
-        self.lbl_bitrate.configure(text=t(f"Битрейт {self._bitrate()} Мбит/с — максимум, который очки берут по USB",
-                                          f"Bitrate {self._bitrate()} Mbit/s, the most the goggles take over USB"))
+        if self.v_tx.get() == "udp":
+            self.lbl_bitrate.configure(
+                text=t(f"Битрейт {self._bitrate():g} Мбит/с — по Wi-Fi потолка USB нет; поменять можно в settings.json "
+                       f"(\"wifi_mbps\").",
+                       f"Bitrate {self._bitrate():g} Mbit/s; Wi-Fi has no USB ceiling. Change it in settings.json "
+                       f"(\"wifi_mbps\")."))
+        else:
+            self.lbl_bitrate.configure(
+                text=t(f"Битрейт {self._bitrate():g} Мбит/с — максимум, который очки берут по USB",
+                       f"Bitrate {self._bitrate():g} Mbit/s, the most the goggles take over USB"))
 
     def _hz_changed(self) -> None:
         self._relabel_bitrate()
         self._save()
+
+    def _apply_transport(self) -> None:
+        """The Wi-Fi block is there only on the Wi-Fi route; the bitrate line and the status card follow too."""
+        self.transport = self.v_tx.get()
+        if self.v_tx.get() == "udp":
+            self.wifi_box.grid()
+        else:
+            self.wifi_box.grid_remove()
+        self._relabel_bitrate()
+
+    def _transport_changed(self) -> None:
+        self._apply_transport()
+        self._save()
+        # the status card is written by the detection thread, which is in its two-second sleep: say something now
+        self._show(t("Проверяю…", "Checking…"), "", MUTED)
+
+    def _host_changed(self) -> None:
+        """A typed address makes Start possible without waiting for the detection thread."""
+        self.host_text = self.v_host.get().strip()
+        if self.v_tx.get() == "udp" and self.session is None:
+            self._save()
+
+    def _find_goggles(self) -> None:
+        """Ask every address on this PC's networks whether it runs the fpvOS receiver (wifigoggles.discover)."""
+        if self.session is not None:
+            return
+        self.btn_find.configure(text=t("Ищу…", "Looking…"))
+        self.log("Searching the network for the goggles")
+
+        def work() -> None:
+            found = wifigoggles.discover()
+            def done() -> None:
+                self.btn_find.configure(text=t("Найти", "Find"))
+                if found:
+                    self.v_host.set(found[0])
+                    self.log("Found: " + ", ".join(found))
+                    if len(found) > 1:
+                        self._show(t("Ответили несколько", "More than one answered"),
+                                   t("Взял первый: ", "Took the first: ") + found[0], AMBER)
+                else:
+                    self.log("Nothing answered on the network")
+                    self._show(t("Никто не ответил", "Nothing answered"),
+                               t("Включи Wi-Fi на очках и выбери fpvOS в списке аппаратов, потом повтори.",
+                                 "Turn Wi-Fi on the goggles and pick fpvOS in the aircraft list, then try again."),
+                               AMBER)
+            self.ui(done)
+        threading.Thread(target=work, daemon=True).start()
 
     def _caption(self, parent, text: str, row: int) -> None:
         tk.Label(parent, text=text, bg=BG, fg=MUTED, font=(FONT, 9, "bold"), anchor="w"
@@ -356,11 +462,14 @@ class Window(tk.Tk):
             self.btn.set(t("Стоп", "Stop"), "stop")
         else:
             self.btn.set(t("Старт", "Start"), "go" if self.ready and self.capture_ok else "off")
-        for seg in (self.seg_hz,):
-            seg.set_enabled(self.session is None)
+        free = self.session is None
+        for seg in (self.seg_hz, self.seg_tx, self.seg_codec):
+            seg.set_enabled(free)
+        self.ent_host.configure(state="normal" if free else "disabled")
 
     def _save(self) -> None:
-        self.saved.update({"hz": int(self.v_hz.get()), "lang": i18n.lang()})
+        self.saved.update({"hz": int(self.v_hz.get()), "lang": i18n.lang(), "transport": self.v_tx.get(),
+                           "codec": self.v_codec.get(), "wifi_host": self.v_host.get().strip()})
         try:
             with open(STATE_FILE, "w", encoding="utf-8") as fh:
                 json.dump(self.saved, fh)
@@ -382,7 +491,26 @@ class Window(tk.Tk):
     # ------------------------------------------------------------------ background: the goggles
     def _detect_loop(self) -> None:
         while not self._closing:
-            if self.session is None:
+            if self.session is None and self.transport == "udp":
+                # Over Wi-Fi there is nothing to detect: the goggles announce nothing and only answer once we send.
+                # So "ready" here means no more than that we have an address to send to; Find checks whether anyone
+                # is actually there.
+                host = self.host_text
+                try:
+                    ok = bool(host) and ipaddress.ip_address(host).version == 4
+                except ValueError:
+                    ok = False
+                if not ok:
+                    self._set_ready(False, t("Нужен адрес очков", "The goggles' address is needed"),
+                                    t("Впиши адрес очков в сети или нажми «Найти».",
+                                      "Type the goggles' address on the network, or press Find."), MUTED)
+                else:
+                    self._set_ready(True, t("Готово к отправке", "Ready to send"),
+                                    t(f"На очках: HaloOS, Wi-Fi включён, в списке аппаратов — fpvOS. Отправлю на "
+                                      f"{host}:{wifigoggles.PORT}.",
+                                      f"On the goggles: HaloOS running, Wi-Fi on, fpvOS picked in the aircraft list. "
+                                      f"Sending to {host}:{wifigoggles.PORT}."), GREEN)
+            elif self.session is None:
                 if not usbgoggles.present():
                     self._set_ready(False, t("Очки не подключены", "Goggles not connected"),
                                     t("Подключи очки к ПК кабелем USB-A → USB-C и включи их.",
@@ -467,11 +595,15 @@ class Window(tk.Tk):
             return
         self._save()
         self._home = (self.winfo_x(), self.winfo_y(), None)
-        sess = Stream(int(self.v_hz.get()), self.log)
+        udp = self.v_tx.get() == "udp"
+        sess = Stream(int(self.v_hz.get()), self.log, transport=self.v_tx.get(),
+                      host=self.v_host.get().strip() if udp else "",
+                      codec=self.v_codec.get() if udp else "h264",
+                      mbps=self._bitrate() if udp else None)
         self.session = sess
         self._sync_button()
         self._show(t("Запускаюсь…", "Starting…"), "", AMBER)
-        self.log(f"Start: {sess.hz} Hz")
+        self.log(f"Start: {sess.hz} Hz, {sess.transport}, {sess.codec}" + (f", {sess.host}" if udp else ""))
         threading.Thread(target=self._monitor, args=(sess,), daemon=True).start()
 
         def work() -> None:
@@ -505,6 +637,22 @@ class Window(tk.Tk):
                 if sess.failed:
                     self._show(t("Захват экрана остановился", "The screen capture stopped"),
                                sess.failed + " " + t("Нажми «Сообщить о проблеме».", "Press Report a problem."), RED)
+                elif sess.transport == "udp":
+                    # The Wi-Fi route has no handshake: we send first and the goggles answer once they have an
+                    # address to answer to. Frames going out with no answer is the one state worth naming, because it
+                    # is what "HaloOS is not receiving" looks like from here.
+                    if state == "no_socket":
+                        self._show(t("Не открылся сокет", "The socket did not open"),
+                                   t("Проверь адрес очков.", "Check the goggles' address."), RED)
+                    elif state == "ready" and sess.sending():
+                        self._show(t("Идёт трансляция", "Streaming"), where, GREEN)
+                    elif sess.sending():
+                        self._show(t("Отправляю, очки не отвечают", "Sending, no answer from the goggles"),
+                                   t("Проверь: очки в той же сети, в списке аппаратов выбран fpvOS.",
+                                     "Check that the goggles are on the same network and fpvOS is picked in the "
+                                     "aircraft list."), AMBER)
+                    else:
+                        self._show(t("Запускаюсь…", "Starting…"), "", AMBER)
                 elif state == "ready" and sess.sending():
                     self._show(t("Идёт трансляция", "Streaming"), where, GREEN)
                 elif state == "ready" and sess.dropping():

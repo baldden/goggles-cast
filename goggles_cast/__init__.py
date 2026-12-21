@@ -1,4 +1,4 @@
-"""Goggles Cast: a Windows PC's screen in DJI Goggles 2 / Integra over USB."""
+"""Goggles Cast: a Windows PC's screen in DJI Goggles 2 / Integra, over USB or over Wi-Fi."""
 import os
 import sys
 

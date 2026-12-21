@@ -1,6 +1,6 @@
 """The capture program (native/gcast_capture.cpp): Desktop Duplication, the cursor and BGRA -> NV12 on the GPU,
-straight into the hardware H.264 encoder, the frames to the goggles on USB. This starts it and reads its status
-lines: "stat ..." once a second, "usb: ..." from the link to the goggles."""
+straight into the hardware encoder, the frames to the goggles over USB or over Wi-Fi. This starts it and reads its
+status lines: "stat ..." once a second, "usb: ..." or "vrx: ..." from the link to the goggles."""
 from __future__ import annotations
 
 import os
@@ -23,12 +23,14 @@ def exe_path() -> str | None:
 
 
 class Capture:
-    def __init__(self, fps: int, mbps: float, on_line=None, log=print):
+    def __init__(self, fps: int, mbps: float, on_line=None, log=print, transport: str = "usb", host: str = "",
+                 port: int = 5700, codec: str = "h264"):
         self.fps, self.mbps = fps, mbps
+        self.transport, self.host, self.port, self.codec = transport, host, port, codec
         self.on_line = on_line or (lambda line: None)
         self.log = log
         self.proc: subprocess.Popen | None = None
-        self.stat: dict[str, str] = {}   # the last "stat" line: fps, mbps, presents, usb_sent, usb_oversize, max_frame...
+        self.stat: dict[str, str] = {}   # the last "stat" line: fps, mbps, presents, sent, oversize, max_frame...
         self.stat_at = 0.0               # when it came
         self.tail: list[str] = []
         self.encoder = ""
@@ -41,7 +43,9 @@ class Capture:
         # the cursor in the picture, a key frame a second (the program adds intra refresh and SPS/PPS)
         args = [exe, "--width", "1920", "--height", "1080", "--fps", str(self.fps), "--bitrate", f"{self.mbps:g}",
                 "--vbv-frames", "1", "--gop", str(self.fps), "--cursor", "1", "--quality", "speed",
-                "--encoder", "auto"]
+                "--encoder", "auto", "--transport", self.transport, "--codec", self.codec]
+        if self.transport == "udp":
+            args += ["--host", self.host, "--port", str(self.port)]
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                      bufsize=0, cwd=os.path.dirname(exe), creationflags=CREATE_NO_WINDOW)
         threading.Thread(target=self._read_err, daemon=True).start()
@@ -56,7 +60,7 @@ class Capture:
                 self.stat = dict(kv.partition("=")[::2] for kv in line[5:].split())
                 self.stat_at = time.time()
             elif line:
-                if line.startswith("encoder ") and " did not open" not in line:
+                if line.startswith("encoder ") and " did not open" not in line:   # "encoder hevc_nvenc 1920x1080@60..."
                     self.encoder = line.split()[1]
                 self.tail = (self.tail + [line])[-20:]
                 self.log("capture: " + line)

@@ -10,13 +10,20 @@
 //   - the encoder's texture: libavcodec D3D11 frames with D3D11_BIND_RENDER_TARGET, pool of one (init_hwframes)
 //   - encoder options: Apollo's (video.cpp amdvce / quicksync, nvenc/nvenc_base.cpp with config.cpp's defaults), a
 //     VBV of one frame, no filler; intra refresh and a key frame every few seconds for the goggles
-// The frames go to the goggles over USB (goggles_usb.h).
+// The frames go to the goggles over USB (goggles_usb.h) or over Wi-Fi (goggles_vrx.h).
 //
 // stdin: the byte 'I' asks for a key frame; closing it ends the program.
-// stderr: one status line per second ("stat ...") and the USB link's lines ("usb: ...").
+// stderr: one status line per second ("stat ..."), a second one on the Wi-Fi route ("vrxstat ..."), and the link's
+// own lines ("usb: ..." / "vrx: ...").
+//
+// Two ways to the goggles, --transport:
+//   usb  DJI Virtual Flight over this PC's USB port (goggles_usb.h). H.264 only: it is DJI's own transport.
+//   udp  HaloOS's fpvOS receiver over Wi-Fi (goggles_vrx.h), H.264 or H.265. The goggles need HaloOS running,
+//        Wi-Fi on and fpvOS picked in the aircraft list; nothing on them has to be modified.
 //
 // Usage: gcast_capture --display \\.\DISPLAY1 --width 1920 --height 1080 --fps 60 --bitrate 24 [--vbv-frames 1]
 //        [--gop 180] [--encoder auto|amf|nvenc|qsv] [--cursor 1] [--quality speed] [--shaders DIR]
+//        [--transport usb|udp] [--host 192.168.1.50] [--port 5700] [--codec h264|h265]
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <timeapi.h>
@@ -73,6 +80,10 @@ struct Args {
   bool cursor = true;
   double min_fps = 0;   // --min-fps: Apollo's minimum_fps_target (0 = its default, fps / 5, at least 10)
   std::wstring shaders;
+  std::string transport = "usb";   // usb: DJI Virtual Flight; udp: HaloOS's fpvOS receiver over Wi-Fi
+  std::string host = "";           // --transport udp: the goggles' address on the network
+  int port = 5700;                 // the port mdc_inject --vrx was given (it answers on port + 1)
+  std::string codec = "h264";      // h264 everywhere; h265 only over udp
 };
 
 static Args parse(int argc, wchar_t **argv) {
@@ -92,6 +103,10 @@ static Args parse(int argc, wchar_t **argv) {
     else if (k == L"--cursor") a.cursor = v != L"0";
     else if (k == L"--min-fps") a.min_fps = _wtof(v.c_str());
     else if (k == L"--shaders") a.shaders = v;
+    else if (k == L"--transport") a.transport = vs;
+    else if (k == L"--host") a.host = vs;
+    else if (k == L"--port") a.port = _wtoi(v.c_str());
+    else if (k == L"--codec") a.codec = vs;
 
   }
   return a;
@@ -255,9 +270,13 @@ struct VPacket { std::vector<uint8_t> au; bool idr; int64_t t_present, t_cap, t_
 // as SPS/PPS + the frame). A forced key frame without them is what left the goggles black in
 // 0.8.21 ("non-existing PPS 0 referenced"): the last ones the encoder gave are put in front when it leaves them out.
 // With intra refresh there is no key frame by the clock, so SPS/PPS also go before a frame every refresh period
-// (g_gop frames): a decoder that starts in the middle of the stream gets them within that time.
+// (g_gop frames): a decoder that starts in the middle of the stream gets them within that time. The same matters as
+// much over Wi-Fi: the fpvOS receiver throws away everything it gets until a frame it can start decoding arrives.
+// In H.265 there are three parameter sets, not two (VPS 32, SPS 33, PPS 34), and the NAL type sits in different bits
+// of a two-byte header, so the walk over the access unit has to know which codec it is reading.
 static std::vector<uint8_t> g_sps_pps;
 static int g_gop = 0, g_since_headers = 0;
+static bool g_hevc = false;
 static void key_frame_headers(std::vector<uint8_t> &au, bool idr) {
   std::vector<uint8_t> hdr;
   bool has_sps = false;
@@ -272,9 +291,11 @@ static void key_frame_headers(std::vector<uint8_t> &au, bool idr) {
     const size_t s = i + 3, e0 = next_start(s);
     size_t e = e0;
     while (e > s && e < au.size() && au[e - 1] == 0) --e;   // a 4-byte start code belongs to the next NAL
-    const int type = s < au.size() ? au[s] & 0x1F : 0;
-    if (type == 7 || type == 8) {
-      if (type == 7) has_sps = true;
+    const int type = s >= au.size() ? -1 : g_hevc ? (au[s] >> 1) & 0x3F : au[s] & 0x1F;
+    const bool is_param_set = g_hevc ? (type >= 32 && type <= 34) : (type == 7 || type == 8);
+    const bool is_sps = g_hevc ? type == 33 : type == 7;
+    if (is_param_set) {
+      if (is_sps) has_sps = true;
       static const uint8_t sc[4] = {0, 0, 0, 1};
       hdr.insert(hdr.end(), sc, sc + 4);
       hdr.insert(hdr.end(), au.begin() + s, au.begin() + e);
@@ -294,7 +315,12 @@ static std::condition_variable g_vq_cv;
 static std::deque<VPacket> g_vq;   // Apollo's mail::video_packets: safe::queue_t, 32 at most, cleared when full
 
 #include "goggles_usb.h"
+#include "goggles_vrx.h"
+// One of the two is set, never both: --transport picks it.
 static usbg::Link *g_usb = nullptr;
+static vrxg::Link *g_vrx = nullptr;
+static int64_t tx_sent() { return g_usb ? g_usb->frames_sent.exchange(0) : g_vrx->frames_sent.exchange(0); }
+static int64_t tx_oversize() { return g_usb ? g_usb->frames_oversize.exchange(0) : g_vrx->frames_oversize.exchange(0); }
 
 // The encoded frames to the goggles, one at a time, in their order (Apollo's video_packets queue -> its sender)
 static void sender_thread() {
@@ -307,12 +333,38 @@ static void sender_thread() {
       p = std::move(g_vq.front());
       g_vq.pop_front();
     }
-    g_usb->send_frame(p.au.data(), p.au.size(), p.idr);   // a frame too big for the goggles asks for a key frame
+    // a frame too big for the goggles asks for a key frame, on either route
+    if (g_usb) g_usb->send_frame(p.au.data(), p.au.size(), p.idr);
+    else g_vrx->send_frame(p.au.data(), p.au.size(), p.idr);
   }
 }
 
 int wmain(int argc, wchar_t **argv) {
   Args a = parse(argc, argv);
+  // What the two routes can carry. H.265 goes only over Wi-Fi: USB is DJI's own Virtual Flight transport and its
+  // frames are H.264. Saying so here is better than a black screen on the goggles.
+  if (a.transport != "usb" && a.transport != "udp") {
+    fprintf(stderr, "error unknown --transport %s (usb or udp)\n", a.transport.c_str());
+    fflush(stderr);
+    return 2;
+  }
+  if (a.codec != "h264" && a.codec != "h265") {
+    fprintf(stderr, "error unknown --codec %s (h264 or h265)\n", a.codec.c_str());
+    fflush(stderr);
+    return 2;
+  }
+  if (a.transport == "udp" && a.host.empty()) {
+    fprintf(stderr, "error --transport udp needs --host, the goggles' address on the network\n");
+    fflush(stderr);
+    return 2;
+  }
+  if (a.transport == "usb" && a.codec != "h264") {
+    fprintf(stderr, "error --codec %s needs --transport udp: Virtual Flight over USB takes H.264 only\n",
+            a.codec.c_str());
+    fflush(stderr);
+    return 2;
+  }
+  g_hevc = a.codec == "h265";
   timeBeginPeriod(1);   // 1 ms timer: the repeat timeouts (10 ms at 100 Hz) are 15.6 ms steps otherwise
   _setmode(_fileno(stdin), _O_BINARY);
   if (a.shaders.empty()) {
@@ -401,7 +453,27 @@ int wmain(int argc, wchar_t **argv) {
     }
     return out1->DuplicateOutput(dev, dup.put());
   };
-  if (FAILED(open_dup())) die("duplicate output");
+  if (const HRESULT hr = open_dup(); FAILED(hr)) {
+    // 0x887A0004: this adapter cannot duplicate this output. 0x887A0022: too many programs already duplicate it.
+    // 0x80070005 (E_ACCESSDENIED): the picture on screen belongs to a secure desktop, which DXGI lets only
+    // LOCAL_SYSTEM capture - the screen saver, the lock screen, a UAC prompt. Naming the desktop turns that from a
+    // hex code into something the user can act on. (During a stream it cannot happen: the capture loop holds
+    // ES_DISPLAY_REQUIRED, so the screen saver does not start. It happens when one is already up at Start.)
+    if (hr == E_ACCESSDENIED) {
+      char desk[128] = {0};
+      DWORD n = 0;
+      if (HDESK in = OpenInputDesktop(0, FALSE, GENERIC_READ)) {
+        if (!GetUserObjectInformationA(in, UOI_NAME, desk, sizeof desk, &n)) desk[0] = 0;
+        CloseDesktop(in);
+      }
+      fprintf(stderr, "error the screen cannot be captured now: %s is on screen, not the desktop%s\n",
+              desk[0] ? desk : "another desktop",
+              desk[0] && _stricmp(desk, "Screen-saver") == 0 ? " (move the mouse and start again)" : "");
+      fflush(stderr);
+      exit(2);
+    }
+    die("duplicate output", (long) hr);
+  }
   DXGI_OUTDUPL_DESC ddesc;
   dup->GetDesc(&ddesc);
   const UINT sw = ddesc.ModeDesc.Width, sh = ddesc.ModeDesc.Height;
@@ -465,15 +537,19 @@ int wmain(int argc, wchar_t **argv) {
   blend_disable_e.p = make_blend(edev, false, false);
 
   // ---- encoder (libavcodec, the encoder's own D3D11 texture) ----
+  // The codec is the first half of every encoder's name, so --codec only changes what is asked for here; everything
+  // downstream is the same hardware path.
+  const std::string cv = g_hevc ? "hevc" : "h264";
   std::vector<std::string> order;
   if (a.encoder == "auto") {   // the encoder of the card the monitor is on first, then the others
-    order = {"h264_nvenc", "h264_amf", "h264_qsv"};
-    const std::string own = adesc.VendorId == 0x1002 ? "h264_amf" : adesc.VendorId == 0x8086 ? "h264_qsv" : "h264_nvenc";
+    order = {cv + "_nvenc", cv + "_amf", cv + "_qsv"};
+    const std::string own = adesc.VendorId == 0x1002 ? cv + "_amf" : adesc.VendorId == 0x8086 ? cv + "_qsv"
+                                                                                             : cv + "_nvenc";
     order.erase(std::find(order.begin(), order.end(), own));
     order.insert(order.begin(), own);
   }
-  else order = {a.encoder == "amf" ? "h264_amf" : a.encoder == "nvenc" ? "h264_nvenc" : a.encoder == "qsv" ? "h264_qsv"
-                                                                                       : a.encoder};
+  else order = {a.encoder == "amf" ? cv + "_amf" : a.encoder == "nvenc" ? cv + "_nvenc"
+                                                 : a.encoder == "qsv" ? cv + "_qsv" : a.encoder};
   AVBufferRef *hwdev = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
   {
     auto *dctx = (AVD3D11VADeviceContext *) ((AVHWDeviceContext *) hwdev->data)->hwctx;
@@ -486,7 +562,9 @@ int wmain(int argc, wchar_t **argv) {
   const int64_t b = (int64_t) (a.bitrate * 1e6);
   // The frame limit as an encoder setting as well (AMF max_au_size, Quick Sync max_frame_size): at most bitrate / fps,
   // never over 52 KB (goggles_usb.h MAX_FRAME is 56 KB); NVENC's CBR keeps the VBV of one frame by itself.
-  const int64_t max_frame_bytes = std::min<int64_t>(b / 8 / a.fps, 52000);
+  // The 52 KB is the USB route's own limit - a bigger frame freezes the goggles there. Over Wi-Fi nothing breaks at
+  // any size, and at a higher bitrate that cap would only starve the picture, so there it is bitrate / fps alone.
+  const int64_t max_frame_bytes = a.transport == "udp" ? b / 8 / a.fps : std::min<int64_t>(b / 8 / a.fps, 52000);
 
   // The periodic refresh: Apollo's intra refresh (nvenc/nvenc_base.cpp enableIntraRefresh), not a key frame by the
   // clock. A key frame every a.gop frames (0.8.22-0.8.24) in a VBV of one frame is a key frame of one frame's size: it
@@ -502,11 +580,15 @@ int wmain(int argc, wchar_t **argv) {
     AVCodecContext *c = avcodec_alloc_context3(codec);
     c->width = a.width; c->height = a.height;
     c->time_base = {1, a.fps}; c->framerate = {a.fps, 1};
-    const bool qsv = name == "h264_qsv";
+    auto suffix = [&name](const char *end) {
+      const size_t n = strlen(end);
+      return name.size() > n && name.compare(name.size() - n, n, end) == 0;
+    };
+    const bool qsv = suffix("_qsv"), amf = suffix("_amf"), nvenc = suffix("_nvenc");
     c->pix_fmt = qsv ? AV_PIX_FMT_QSV : AV_PIX_FMT_D3D11; c->sw_pix_fmt = AV_PIX_FMT_NV12;
     // with intra refresh: NVENC takes gop_size as the refresh period and makes the GOP infinite (FFmpeg nvenc.c);
     // AMF and QSV get an IDR period no stream reaches (the refresh is set below)
-    c->gop_size = refresh && name != "h264_nvenc" ? 1000000 : a.gop; c->max_b_frames = 0;
+    c->gop_size = refresh && !nvenc ? 1000000 : a.gop; c->max_b_frames = 0;
     c->bit_rate = c->rc_max_rate = c->rc_min_rate = b;
     c->rc_buffer_size = (int) (b / a.fps * a.vbv_frames);   // Apollo: bitrate / framerate (vbv_frames 1)
     c->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_CLOSED_GOP;
@@ -539,24 +621,29 @@ int wmain(int argc, wchar_t **argv) {
       c->hw_frames_ctx = frames;
     }
     AVDictionary *o = nullptr;
-    if (name == "h264_amf") {
+    if (amf) {
       // Apollo video.cpp amdvce H.264 with config.cpp's defaults (usage ultralowlatency, rc vbr_latency,
       // enforce_hrd 0, preanalysis 0, vbaq 1, coder auto; amd_quality set to speed by the profiles)
       av_dict_set(&o, "filler_data", "0", 0);
       av_dict_set(&o, "forced_idr", "1", 0);
       av_dict_set(&o, "latency", "1", 0);
       av_dict_set(&o, "async_depth", "1", 0);
-      av_dict_set(&o, "frame_skipping", "0", 0);
+      av_dict_set(&o, g_hevc ? "skip_frame" : "frame_skipping", "0", 0);   // the same thing, renamed in hevc_amf
       av_dict_set(&o, "preencode", "0", 0);
       av_dict_set(&o, "quality", a.quality.c_str(), 0);   // Apollo option amd_quality (default balanced); the profiles: speed
       av_dict_set(&o, "rc", "vbr_latency", 0);
       av_dict_set(&o, "usage", "ultralowlatency", 0);
       av_dict_set(&o, "vbaq", "1", 0);
       av_dict_set(&o, "enforce_hrd", "0", 0);
-      av_dict_set(&o, "header_spacing", std::to_string(a.gop).c_str(), 0);   // SPS/PPS every a.gop frames as well
-      if (refresh)   // macroblocks coded whole per frame: the whole 1920x1088 picture (120 x 68) in a.gop frames
+      // Parameter sets repeated, so a decoder joining mid-stream can start: h264_amf counts frames between them,
+      // hevc_amf only takes where to put them (none / gop / idr).
+      if (g_hevc) av_dict_set(&o, "header_insertion_mode", "gop", 0);
+      else av_dict_set(&o, "header_spacing", std::to_string(a.gop).c_str(), 0);
+      if (refresh && !g_hevc)   // macroblocks coded whole per frame: the whole 1920x1088 picture (120 x 68) in a.gop frames
         av_dict_set(&o, "intra_refresh_mb", std::to_string((120 * 68 + a.gop - 1) / a.gop).c_str(), 0);
-      av_dict_set(&o, "profile", "constrained_baseline", 0);   // what the simulator app sends the goggles
+      // H.264: the profile DJI's simulator app sends the goggles. H.265 has no baseline at all; main is the one
+      // every decoder takes, the goggles' vc8000d included.
+      av_dict_set(&o, "profile", g_hevc ? "main" : "constrained_baseline", 0);
       av_dict_set(&o, "max_au_size", std::to_string(max_frame_bytes * 8).c_str(), 0);   // in bits
     } else if (qsv) {
       // Apollo video.cpp quicksync H.264 (config.cpp: qsv preset medium)
@@ -567,14 +654,14 @@ int wmain(int argc, wchar_t **argv) {
       av_dict_set(&o, "low_power", "1", 0);
       av_dict_set(&o, "recovery_point_sei", "0", 0);
       av_dict_set(&o, "pic_timing_sei", "0", 0);
-      av_dict_set(&o, "max_dec_frame_buffering", "1", 0);
-      av_dict_set(&o, "profile", "baseline", 0);
+      if (!g_hevc) av_dict_set(&o, "max_dec_frame_buffering", "1", 0);   // h264_qsv only
+      av_dict_set(&o, "profile", g_hevc ? "main" : "baseline", 0);
       av_dict_set(&o, "max_frame_size", std::to_string(max_frame_bytes).c_str(), 0);
       if (refresh) {
         av_dict_set(&o, "int_ref_type", "vertical", 0);
         av_dict_set(&o, "int_ref_cycle_size", std::to_string(a.gop).c_str(), 0);
       }
-    } else if (name == "h264_nvenc") {
+    } else if (nvenc) {
       // Apollo nvenc/nvenc_base.cpp with nvenc_config.h's defaults: P1, ultra low latency, CBR, zeroReorderDelay,
       // no lookahead, lowDelayKeyFrameScale 1, two pass at quarter resolution, no AQ, no filler
       av_dict_set(&o, "preset", "p1", 0);
@@ -587,7 +674,7 @@ int wmain(int argc, wchar_t **argv) {
       av_dict_set(&o, "multipass", "qres", 0);
       av_dict_set(&o, "forced-idr", "1", 0);
       av_dict_set(&o, "cbr_padding", "0", 0);
-      av_dict_set(&o, "profile", "baseline", 0);
+      av_dict_set(&o, "profile", g_hevc ? "main" : "baseline", 0);
       if (refresh) av_dict_set(&o, "intra-refresh", "1", 0);
     }
     int r = avcodec_open2(c, codec, &o);
@@ -602,8 +689,12 @@ int wmain(int argc, wchar_t **argv) {
     return c;
   };
   bool enc_refresh = false;
-  const bool can_refresh = a.gop > 0;
   for (auto &name : order) {
+    // AMD's H.265 encoder has no intra refresh: FFmpeg's hevc_amf has no intra_refresh_mb, unlike h264_amf. Asking
+    // for it there would be ignored without a word and the stream would quietly go without any periodic refresh, so
+    // on that one encoder the key frame every GOP is chosen outright.
+    const bool can_refresh = a.gop > 0 && !(g_hevc && name.size() > 4
+                                            && name.compare(name.size() - 4, 4, "_amf") == 0);
     enc = open_encoder(name, can_refresh);
     enc_refresh = enc && can_refresh;
     if (!enc && can_refresh) enc = open_encoder(name, false);   // again with a key frame every GOP
@@ -664,8 +755,13 @@ int wmain(int argc, wchar_t **argv) {
   g_freq = freq;
   g_gop = a.gop;
   crc_tables();
-  g_usb = new usbg::Link();
-  g_usb->start();
+  if (a.transport == "udp") {
+    g_vrx = new vrxg::Link(a.host, (uint16_t) a.port, g_hevc ? vrxg::CODEC_H265 : vrxg::CODEC_H264);
+    g_vrx->start();
+  } else {
+    g_usb = new usbg::Link();
+    g_usb->start();
+  }
   std::thread(sender_thread).detach();
   const int RING = 5, QMAX = 1;   // 1 waiting + 1 being converted, the rest free
   struct Slot {
@@ -851,15 +947,19 @@ int wmain(int argc, wchar_t **argv) {
         double dt = double(now - last_stat) / freq;
         fprintf(stderr, "stat fps=%.1f mbps=%.1f cap_enc_ms=%.2f cap_enc_max_ms=%.2f present_cap_ms=%.2f "
                 "present_cap_max_ms=%.2f acc_lost=%lld late=%lld repeats=%lld ptr=%lld queue_drop=%lld "
-                "late_tick=%lld max_queue=%lld presents=%lld usb_sent=%lld usb_oversize=%lld max_frame=%lld key=%lld\n",
+                "late_tick=%lld max_queue=%lld presents=%lld sent=%lld oversize=%lld max_frame=%lld key=%lld\n",
                 frames_out / dt, bytes_out * 8 / dt / 1e6, frames_out ? sum_cap_enc * 1000.0 / freq / frames_out : 0.0,
                 max_cap_enc * 1000.0 / freq, frames_out ? sum_present_cap * 1000.0 / freq / frames_out : 0.0,
                 max_present_cap * 1000.0 / freq, (long long) g_acc_lost.exchange(0), (long long) g_late.exchange(0),
                 (long long) g_repeats.exchange(0), (long long) g_ptr.exchange(0), (long long) n_queue_drop.exchange(0),
                 (long long) g_late_tick.exchange(0), (long long) max_queue.exchange(0),
-                (long long) (g_presents.exchange(0) / dt), (long long) g_usb->frames_sent.exchange(0),
-                (long long) g_usb->frames_oversize.exchange(0), (long long) max_frame,
+                (long long) (g_presents.exchange(0) / dt), (long long) tx_sent(),
+                (long long) tx_oversize(), (long long) max_frame,
                 (long long) last_key);
+        if (g_vrx)
+          fprintf(stderr, "vrxstat datagrams=%lld send_failed=%lld idr_asked=%lld answered=%d\n",
+                  (long long) g_vrx->datagrams.exchange(0), (long long) g_vrx->send_failed.exchange(0),
+                  (long long) g_vrx->idr_asked.exchange(0), (int) g_vrx->ready.load());
         fflush(stderr);
         last_stat = now; frames_out = bytes_out = sum_cap_enc = max_cap_enc = sum_present_cap = max_present_cap = max_frame = 0;
       }

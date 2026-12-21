@@ -1,6 +1,6 @@
 # Goggles Cast
 
-Streams a Windows PC's screen to DJI Goggles 2 / DJI Integra over a single USB cable.
+Streams a Windows PC's screen to DJI Goggles 2 / DJI Integra, over a single USB cable or over Wi-Fi.
 
 For the stream the main monitor switches to 1920x1080 at the goggles' refresh rate (60 or 100 Hz). The GPU captures and encodes it as H.264, and the goggles show it the way they show DJI Virtual Flight. At Stop the monitor returns to its own mode.
 
@@ -22,6 +22,29 @@ For the stream the main monitor switches to 1920x1080 at the goggles' refresh ra
 
 The bitrate is set by itself to the most the goggles take over USB: 24 Mbit/s at 60 Hz, 32 Mbit/s at 100 Hz. A log is written to `stats\journal.txt` next to the program. If something does not work, press **Report a problem** in the window, write a line about what you see and press Send: the log goes to the developer (without your Windows user name), no account needed.
 
+## Over Wi-Fi
+
+**Needs HaloOS on the goggles.** Over Wi-Fi the goggles do not receive in DJI Virtual Flight: that is a USB-only mode
+of DJI's own. What receives over the network is HaloOS's fpvOS receiver, so this route works only on goggles running
+HaloOS. Nothing on them has to be changed or installed for it: the receiver already listens on every interface, and it
+answers a sender it was never told about.
+
+1. On the goggles: turn **Wi-Fi** on and join the same network as the PC (a router both are on, or a hotspot the PC
+   runs), then pick **fpvOS** in the aircraft list. That is what starts the receiver.
+2. In Goggles Cast pick **Wi-Fi** under "Where to send", then press **Find** (or type the goggles' address).
+3. Pick the codec and press **Start**.
+
+**H.264 or H.265.** The receiver takes both, and the codec is named in every datagram, so it can be changed between
+runs with nothing to set on the goggles. H.265 carries the same picture in less of the air, which matters on a busy
+network; against that, HaloOS runs its decoder without the "disable reorder" option for H.265 (with it the picture goes
+black), so H.265 arrives a little later than H.264. Which is the better trade depends on the network, so try both: the
+journal records the bitrate actually sent, the datagram count and how long a requested key frame took.
+
+Over USB the codec choice is not offered, because DJI's transport there carries H.264.
+
+The bitrate over Wi-Fi starts at 30 Mbit/s; the USB ceiling does not apply. Change it with `"wifi_mbps"` in
+`settings.json` next to the program.
+
 ## Building from source
 
 Only for building the installer yourself: Python 3.13 with PyInstaller, MSYS2 (UCRT64) for the capture program in `native/`, and Inno Setup 6.
@@ -42,6 +65,10 @@ Written for this project:
 
 - The protocol of DJI Virtual Flight with the goggles: session, heartbeats, simulator mode, video packet framing. Worked out from DJI's Virtual Flight app.
 - The USB link to the goggles (`native/goggles_usb.h`), written in C++, and the window application.
+- The Wi-Fi link (`native/goggles_vrx.h`, `goggles_cast/wifigoggles.py`): the VRX1 datagram format, the control
+  protocol and the search for the goggles on the network, worked out by reading HaloOS's own `mdc_inject` and
+  `halo_fpvos.sh`. Checked on the loopback by `native/vrx_framing_test.cpp` (run by the build) and end to end by
+  `tools/vrx_test.py`.
 - The capture and frame pacing in `native/gcast_capture.cpp`: a port of [Apollo](https://github.com/ClassicOldSong/Apollo)'s capture and encoder code (GPL-3.0, `native/LICENSE.apollo`).
 
 From [G2 Bridge](https://github.com/Ammaar-Alam/g2-bridge) (GPL-3.0), which first showed that a PC can drive the goggles directly over USB:
