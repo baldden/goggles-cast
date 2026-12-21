@@ -124,7 +124,16 @@ def discover(codec: str = "h265", port: int = PORT, timeout: float = 2.0) -> lis
     except OSError:
         pass
     th.join(0.5)
-    return answered
+    # Answers come in any order, and the same goggles can answer twice: over Wi-Fi and over the USB cable, whose DJI
+    # mode (HaloOS "ADB off", stock firmware) is also a network (RNDIS: PC 192.168.60.1, goggles 192.168.60.2; seen
+    # 2026-12-21). The address on the network of the PC's default route (the Wi-Fi) goes first.
+    main = local_ipv4()[:1]
+    def on_main(a: str) -> bool:
+        try:
+            return bool(main) and ipaddress.ip_address(a) in ipaddress.ip_network(main[0] + "/24", strict=False)
+        except ValueError:
+            return False
+    return sorted(answered, key=lambda a: not on_main(a))
 
 
 def check(host: str, codec: str = "h265", port: int = PORT, timeout: float = 1.5) -> str:

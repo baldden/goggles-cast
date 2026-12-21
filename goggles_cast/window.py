@@ -184,6 +184,7 @@ class Window(tk.Tk):
         # the stream's own socket. The check holds this while it runs; Start waits for it, Find is never run with it.
         self._port_lock = threading.Lock()
         self._finding = False
+        self._searched_at = 0.0   # when the detection last searched the network itself (no answer at the address)
         self.capture_ok = exe_path() is not None
         self.uiq: queue.Queue = queue.Queue()
         self._closing = False
@@ -527,22 +528,39 @@ class Window(tk.Tk):
                 # Find sends, to the one address, and Start is offered only once it has answered.
                 host = self.host_text
                 ok = bool(_goggles_address(host))
-                if not ok:
-                    self._set_ready(False, t("Нужен адрес очков", "The goggles' address is needed"),
-                                    t("Нажми «Найти» или впиши адрес очков в сети.",
-                                      "Press Find, or type the goggles' address on the network."), MUTED)
-                elif not self._finding:
+                answer = ""
+                if ok and not self._finding:
                     with self._port_lock:
                         answer = wifigoggles.check(host, self.codec_text) if self.session is None else "busy"
                     if answer == "busy" or host != self.host_text or self.session is not None or self._finding:
-                        pass   # no check made, or it is out of date: the next round decides
+                        answer = "stale"   # no check made, or it is out of date: the next round decides
                     elif answer == "ok":
                         self._set_ready(True, t("Очки отвечают", "The goggles answer"),
                                         t(f"fpvOS на {host}. Можно нажимать «Старт».",
                                           f"fpvOS at {host}. Press Start."), GREEN)
-                    else:
-                        self._set_ready(False, t(f"Очки не отвечают ({host})", f"The goggles do not answer ({host})"),
-                                        self._wifi_steps(), AMBER)
+                # No address, or none answers at it: the router may have given the goggles another one. Search the
+                # network as Find does, at most every 10 s (a search is one datagram to each address of the PC's /24),
+                # and take the address that answers.
+                if answer in ("", "silent") and not self._finding and self.session is None \
+                        and time.time() - self._searched_at >= 10:
+                    self._searched_at = time.time()
+                    with self._port_lock:
+                        found = [a for a in wifigoggles.discover(self.codec_text) if _goggles_address(a)]
+                    if found and self.session is None and self.transport == "udp" and found[0] != self.host_text:
+                        self.log(f"The goggles answer at {found[0]}" + (f", not at {host}" if ok else ""))
+                        self.ui(lambda a=found[0]: self.v_host.set(a))   # _host_changed saves it; next round checks
+                        time.sleep(0.5)
+                        continue
+                if self.host_text != host or not (self.session is None and self.transport == "udp"):
+                    pass
+                elif not ok and not self._searched_at:
+                    self._set_ready(False, t("Ищу очки в сети…", "Looking for the goggles on the network…"), "", MUTED)
+                elif not ok:   # searched, and nothing answered
+                    self._set_ready(False, t("Очки не найдены в сети", "The goggles are not on the network"),
+                                    self._wifi_steps(), AMBER)
+                elif answer == "silent":
+                    self._set_ready(False, t(f"Очки не отвечают ({host})", f"The goggles do not answer ({host})"),
+                                    self._wifi_steps(), AMBER)
                 time.sleep(0.5 if ok else 2)   # a check itself takes up to 1.5 s of the round
                 continue
             elif self.session is None:
