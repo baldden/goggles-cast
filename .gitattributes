@@ -1,0 +1,2 @@
+# patch(1) applies these to FFmpeg sources with LF line ends: never converted to CRLF on checkout
+*.patch text eol=lf

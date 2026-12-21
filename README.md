@@ -29,10 +29,13 @@ of DJI's own. What receives over the network is HaloOS's fpvOS receiver, so this
 HaloOS. Nothing on them has to be changed or installed for it: the receiver already listens on every interface, and it
 answers a sender it was never told about.
 
-1. On the goggles: turn **Wi-Fi** on and join the same network as the PC (a router both are on, or a hotspot the PC
-   runs), then pick **fpvOS** in the aircraft list. That is what starts the receiver.
-2. In Goggles Cast pick **Wi-Fi** under "Where to send", then press **Find** (or type the goggles' address).
-3. Pick the codec and press **Start**.
+1. On the goggles, once: **HaloOS › Network › WiFi networks**, pick the PC's network and type its password.
+2. **HaloOS › Network › WiFi**: on.
+3. Pick **fpvOS** in the aircraft list. That is what starts the receiver.
+4. In Goggles Cast pick **Wi-Fi** under "Route", then press **Find** (or type the goggles' address). Goggles Cast asks
+   the goggles every few seconds whether they are there; **Start** is offered once they answer.
+
+DJI's own "Wireless streaming" screen turns the goggles' Wi-Fi off when you leave it: after it, step 2 again.
 
 **H.264 or H.265.** The receiver takes both, and the codec is named in every datagram, so it can be changed between
 runs with nothing to set on the goggles. Over Wi-Fi each is set for the most picture per bit at no latency worth

@@ -16,6 +16,7 @@ import ipaddress
 import socket
 import struct
 import threading
+import time
 
 PORT = 5700            # halo_fpvos.sh: PORT=5700, and mdc_inject answers on PORT + 1
 DEFAULT_MBPS = 30.0    # a starting point for 5 GHz; settings.json "wifi_mbps" overrides it
@@ -124,6 +125,39 @@ def discover(codec: str = "h265", port: int = PORT, timeout: float = 2.0) -> lis
         pass
     th.join(0.5)
     return answered
+
+
+def check(host: str, codec: str = "h265", port: int = PORT, timeout: float = 1.5) -> str:
+    """Whether the fpvOS receiver at host is there, before a stream is started: the same header-only probe as
+    discover(), to one address. mdc_inject answers with HELLO once a second to whoever sent last, so an answer comes
+    within about a second. Returns
+      "ok"     - a VRXC answer: fpvOS is picked and its receiver runs;
+      "silent" - no answer: the goggles are off, Wi-Fi is off on them, they are on another network, or fpvOS is not
+                 picked. These cannot be told apart from here: the "port unreachable" an address with no receiver
+                 sends back is not reported to the socket on Windows (tried 2026-12-21, even on 127.0.0.1);
+      "busy"   - port+1 is taken on this PC (a stream or a search of ours): no check made.
+    Side effect on the goggles, as with Find: the receiver records the probe's codec and its decoder is built for it."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("", port + 1))
+    except OSError:
+        return "busy"
+    try:
+        sock.settimeout(0.25)
+        end = time.monotonic() + timeout
+        sock.sendto(_probe(codec), (host, port))
+        while time.monotonic() < end:
+            try:
+                data, addr = sock.recvfrom(64)
+            except (socket.timeout, ConnectionResetError):
+                continue
+            if data[:4] == MAGIC_CTRL and addr[0] == host:
+                return "ok"
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return "silent"
 
 
 def max_bitrate(_fps: int = 60) -> float:

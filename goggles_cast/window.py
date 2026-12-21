@@ -165,7 +165,11 @@ class Window(tk.Tk):
             except tk.TclError:
                 pass
         self.session: Stream | None = None
-        self.ready = False   # the goggles are on USB with DJI's driver
+        self.ready = False   # USB: the goggles are plugged in with DJI's driver; Wi-Fi: their receiver answered
+        # The goggles' answer port (5701) is taken by one socket at a time: the detection's check, Find's search and
+        # the stream's own socket. The check holds this while it runs; Start waits for it, Find is never run with it.
+        self._port_lock = threading.Lock()
+        self._finding = False
         self.capture_ok = exe_path() is not None
         self.uiq: queue.Queue = queue.Queue()
         self._closing = False
@@ -261,6 +265,11 @@ class Window(tk.Tk):
         self.seg_tx = Segmented(root, self, [("usb", "USB"), ("udp", "Wi-Fi")], self.v_tx, self._transport_changed)
         self._row(self.seg_tx, row)
         row += 1
+        # which goggles each route is for and what it needs on them, in one line under the choice
+        self.lbl_route = tk.Label(root, bg=BG, fg=MUTED, font=(FONT, 8), anchor="w", justify="left",
+                                  wraplength=wrap_all)
+        self.lbl_route.grid(row=row, column=0, columnspan=2, sticky="w", pady=(self.px(2), 0))
+        row += 1
         # everything the Wi-Fi route needs, in one frame so it can be hidden whole when the route is USB
         self.wifi_box = tk.Frame(root, bg=BG)
         self.wifi_box.grid(row=row, column=0, columnspan=2, sticky="ew")
@@ -283,6 +292,7 @@ class Window(tk.Tk):
         self.btn_find.grid(row=0, column=1, sticky="e", padx=(self.px(8), 0))
         self._caption(self.wifi_box, t("Кодек", "Codec"), 1)
         self.v_codec = tk.StringVar(value=saved.get("codec") if saved.get("codec") in CODECS else "h264")
+        self.codec_text = self.v_codec.get()   # for the detection thread, as host_text
         self.seg_codec = Segmented(self.wifi_box, self, [("h264", "H.264"), ("h265", "H.265")], self.v_codec,
                                    self._save)
         self._row(self.seg_codec, 1)
@@ -327,34 +337,47 @@ class Window(tk.Tk):
         self.transport = self.v_tx.get()
         if self.v_tx.get() == "udp":
             self.wifi_box.grid()
+            self.lbl_route.configure(text=t(
+                "Только очки с HaloOS: приёмник fpvOS, очки и ПК в одной сети Wi-Fi.",
+                "Only goggles running HaloOS: its fpvOS receiver, the goggles and the PC on one Wi-Fi network."))
         else:
             self.wifi_box.grid_remove()
+            self.lbl_route.configure(text=t(
+                "Любые DJI Goggles 2: кабель USB-A → USB-C, на очках — DJI Virtual Flight.",
+                "Any DJI Goggles 2: a USB-A to USB-C cable, DJI Virtual Flight on the goggles."))
         self._relabel_bitrate()
 
     def _transport_changed(self) -> None:
         self._apply_transport()
         self._save()
-        # the status card is written by the detection thread, which is in its two-second sleep: say something now
-        self._show(t("Проверяю…", "Checking…"), "", MUTED)
+        # the status card is written by the detection thread, which is in its sleep: say something now, and no Start
+        # until it has looked at the new route
+        self._set_ready(False, t("Проверяю…", "Checking…"), "", MUTED)
 
     def _host_changed(self) -> None:
-        """A typed address makes Start possible without waiting for the detection thread."""
+        """A new address: Start waits until the goggles answer at it (the detection thread checks it)."""
         self.host_text = self.v_host.get().strip()
         if self.v_tx.get() == "udp" and self.session is None:
             self._save()
+            self._set_ready(False, t("Проверяю…", "Checking…"), "", MUTED)   # until the new address has answered
 
     def _find_goggles(self) -> None:
         """Ask every address on this PC's networks whether it runs the fpvOS receiver (wifigoggles.discover)."""
         if self.session is not None:
             return
+        if self._finding:
+            return
+        self._finding = True
         self.btn_find.configure(text=t("Ищу…", "Looking…"))
         self.log("Searching the network for the goggles")
 
         codec = self.v_codec.get()
 
         def work() -> None:
-            found = wifigoggles.discover(codec)
+            with self._port_lock:   # not while the detection's check holds the answer port
+                found = wifigoggles.discover(codec)
             def done() -> None:
+                self._finding = False
                 self.btn_find.configure(text=t("Найти", "Find"))
                 if found:
                     self.v_host.set(found[0])
@@ -364,10 +387,7 @@ class Window(tk.Tk):
                                    t("Взял первый: ", "Took the first: ") + found[0], AMBER)
                 else:
                     self.log("Nothing answered on the network")
-                    self._show(t("Никто не ответил", "Nothing answered"),
-                               t("Включи Wi-Fi на очках и выбери fpvOS в списке аппаратов, потом повтори.",
-                                 "Turn Wi-Fi on the goggles and pick fpvOS in the aircraft list, then try again."),
-                               AMBER)
+                    self._show(t("Никто не ответил", "Nothing answered"), self._wifi_steps(), AMBER)
             self.ui(done)
         threading.Thread(target=work, daemon=True).start()
 
@@ -464,6 +484,7 @@ class Window(tk.Tk):
         self.ent_host.configure(state="normal" if free else "disabled")
 
     def _save(self) -> None:
+        self.codec_text = self.v_codec.get()
         self.saved.update({"hz": int(self.v_hz.get()), "lang": i18n.lang(), "transport": self.v_tx.get(),
                            "codec": self.v_codec.get(), "wifi_host": self.v_host.get().strip()})
         try:
@@ -488,9 +509,8 @@ class Window(tk.Tk):
     def _detect_loop(self) -> None:
         while not self._closing:
             if self.session is None and self.transport == "udp":
-                # Over Wi-Fi there is nothing to detect: the goggles announce nothing and only answer once we send.
-                # So "ready" here means no more than that we have an address to send to; Find checks whether anyone
-                # is actually there.
+                # The goggles announce nothing over Wi-Fi, but their receiver answers: the check sends it the probe
+                # Find sends, to the one address, and Start is offered only once it has answered.
                 host = self.host_text
                 try:
                     ok = bool(host) and ipaddress.ip_address(host).version == 4
@@ -498,14 +518,22 @@ class Window(tk.Tk):
                     ok = False
                 if not ok:
                     self._set_ready(False, t("Нужен адрес очков", "The goggles' address is needed"),
-                                    t("Впиши адрес очков в сети или нажми «Найти».",
-                                      "Type the goggles' address on the network, or press Find."), MUTED)
-                else:
-                    self._set_ready(True, t("Готово к отправке", "Ready to send"),
-                                    t(f"На очках: HaloOS, Wi-Fi включён, в списке аппаратов — fpvOS. Отправлю на "
-                                      f"{host}:{wifigoggles.PORT}.",
-                                      f"On the goggles: HaloOS running, Wi-Fi on, fpvOS picked in the aircraft list. "
-                                      f"Sending to {host}:{wifigoggles.PORT}."), GREEN)
+                                    t("Нажми «Найти» или впиши адрес очков в сети.",
+                                      "Press Find, or type the goggles' address on the network."), MUTED)
+                elif not self._finding:
+                    with self._port_lock:
+                        answer = wifigoggles.check(host, self.codec_text) if self.session is None else "busy"
+                    if answer == "busy" or host != self.host_text or self.session is not None or self._finding:
+                        pass   # no check made, or it is out of date: the next round decides
+                    elif answer == "ok":
+                        self._set_ready(True, t("Очки отвечают", "The goggles answer"),
+                                        t(f"fpvOS на {host}. Можно нажимать «Старт».",
+                                          f"fpvOS at {host}. Press Start."), GREEN)
+                    else:
+                        self._set_ready(False, t(f"Очки не отвечают ({host})", f"The goggles do not answer ({host})"),
+                                        self._wifi_steps(), AMBER)
+                time.sleep(0.5 if ok else 2)   # a check itself takes up to 1.5 s of the round
+                continue
             elif self.session is None:
                 if not usbgoggles.present():
                     self._set_ready(False, t("Очки не подключены", "Goggles not connected"),
@@ -523,6 +551,19 @@ class Window(tk.Tk):
                                     t("На очках открой More → DJI Virtual Flight и нажми «Старт».",
                                       "On the goggles open More > DJI Virtual Flight, then press Start."), GREEN)
             time.sleep(2)
+
+    def _wifi_steps(self) -> str:
+        """What the Wi-Fi route needs on the goggles, as steps: the menus are HaloOS's (halo_os.so's own strings)."""
+        return t("На очках с HaloOS:\n"
+                 "1. Один раз: HaloOS › Network › WiFi networks — сеть этого ПК и пароль.\n"
+                 "2. HaloOS › Network › WiFi — включить.\n"
+                 "3. В списке аппаратов выбрать fpvOS.\n"
+                 "Экран DJI «Wireless streaming» выключает Wi-Fi очков: после него снова шаг 2.",
+                 "On goggles running HaloOS:\n"
+                 "1. Once: HaloOS > Network > WiFi networks - this PC's network and its password.\n"
+                 "2. HaloOS > Network > WiFi - on.\n"
+                 "3. Pick fpvOS in the aircraft list.\n"
+                 "DJI's \"Wireless streaming\" screen turns the goggles' Wi-Fi off: step 2 again after it.")
 
     # ------------------------------------------------------------------ actions
     def _report(self) -> None:
@@ -604,6 +645,8 @@ class Window(tk.Tk):
 
         def work() -> None:
             try:
+                with self._port_lock:   # the detection's check lets go of the goggles' answer port first
+                    pass
                 sess.start()
             except Exception as e:  # noqa: BLE001
                 self.log(f"Start failed: {e}")
