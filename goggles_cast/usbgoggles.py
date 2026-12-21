@@ -13,20 +13,37 @@ VID_PID = "USB\\VID_2CA3&PID_0020"   # the goggles as a USB device (USB-A to USB
 MAX_MBPS = {60: 24, 75: 30, 90: 32, 100: 32}
 
 
-def present() -> bool:
-    """The goggles are on USB now (cfgmgr32: present devices of the USB enumerator)."""
+# The same goggles in a USB mode DJI's PC side does not know: HaloOS starts them in its default mode (uvc,bulk,adb),
+# which DJI's own uvc modes also use, with id 0x0021 - a USB camera plus ADB. DJI's driver binds 0x0020 only, so
+# there the goggles cannot be reached. HaloOS > USB mode > "Stock USB + ADB" puts back DJI's mode (0x0020); a
+# restart of the goggles undoes it (halo_usb.sh; seen on the owner's goggles 2026-12-21: switched 12-20, rebooted).
+VID_PID_CAMERA = "USB\\VID_2CA3&PID_0021"
+
+
+def _usb_ids() -> list[str]:
+    """Present devices of the USB enumerator (cfgmgr32), upper case."""
     try:
         cfg = ctypes.WinDLL("cfgmgr32")
     except OSError:
-        return False
+        return []
     flags = 0x1 | 0x100   # CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT
     size = ctypes.c_ulong(0)
     if cfg.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), "USB", flags) != 0 or not size.value:
-        return False
+        return []
     buf = ctypes.create_unicode_buffer(size.value)
     if cfg.CM_Get_Device_ID_ListW("USB", buf, size, flags) != 0:
-        return False
-    return any(i.upper().startswith(VID_PID) for i in buf[:size.value].split("\0"))
+        return []
+    return [i.upper() for i in buf[:size.value].split("\0") if i]
+
+
+def present() -> bool:
+    """The goggles are on USB now, in DJI's mode."""
+    return any(i.startswith(VID_PID) for i in _usb_ids())
+
+
+def camera_mode() -> bool:
+    """The goggles are on USB, but in the USB camera mode (HaloOS's default after a restart): see VID_PID_CAMERA."""
+    return any(i.startswith(VID_PID_CAMERA) for i in _usb_ids())
 
 
 def driver_ok() -> bool:

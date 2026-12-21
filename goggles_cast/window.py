@@ -535,7 +535,13 @@ class Window(tk.Tk):
                 time.sleep(0.5 if ok else 2)   # a check itself takes up to 1.5 s of the round
                 continue
             elif self.session is None:
-                if not usbgoggles.present():
+                if not usbgoggles.present() and usbgoggles.camera_mode():
+                    self._set_ready(False, t("Очки в режиме USB-камеры", "The goggles are in USB camera mode"),
+                                    t("В этом режиме ПК их не видит. На очках с HaloOS: HaloOS › USB mode › Stock "
+                                      "USB + ADB. После перезагрузки очков — снова.",
+                                      "The PC cannot reach them in it. On goggles running HaloOS: HaloOS > USB mode > "
+                                      "Stock USB + ADB. Again after the goggles restart."), AMBER)
+                elif not usbgoggles.present():
                     self._set_ready(False, t("Очки не подключены", "Goggles not connected"),
                                     t("Подключи очки к ПК кабелем USB-A → USB-C и включи их.",
                                       "Plug the goggles into the PC with a USB-A to USB-C cable and turn them on."),
