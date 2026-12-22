@@ -689,7 +689,7 @@ class Window(tk.Tk):
         win.title(t("Ответы на твои отчёты", "Answers to your reports"))
         win.resizable(False, False)
         win.transient(self)
-        box = tk.Text(win, width=52, height=min(20, 3 + 4 * len(shown)), bg=CARD, fg=TEXT, relief="flat",
+        box = tk.Text(win, width=52, height=min(22, 3 + 6 * len(shown)), bg=CARD, fg=TEXT, relief="flat",
                       font=(FONT, 10), wrap="word", padx=self.px(10), pady=self.px(8))
         box.pack(fill="both")
         box.tag_configure("head", foreground=MUTED, font=(FONT, 9))
@@ -699,7 +699,10 @@ class Window(tk.Tk):
             box.insert("end", ("\n\n" if i else "") + t("Отчёт", "Report") + f" {a['date']}{fixed}\n", "head")
             if a["said"] and a["said"] != "(nothing written)":
                 box.insert("end", f"«{a['said']}»\n", "said")
-            box.insert("end", "\n\n".join(x.strip() for x in a["answers"]))
+            box.insert("end", "\n\n".join(x.strip() for x in a["answers"]) + "\n")
+            line = tk.Frame(box, bg=CARD)
+            box.window_create("end", window=line, pady=self.px(4))
+            self._verdict(line, a, win)
         box.configure(state="disabled")
         report.mark_read(shown, self.log_path)
         for a in shown:
@@ -708,9 +711,56 @@ class Window(tk.Tk):
         win.update_idletasks()
         win.geometry(f"+{max(0, self.winfo_x() - self.px(60))}+{self.winfo_y() + self.px(60)}")
 
+    def _verdict(self, line: tk.Frame, a: dict, win: tk.Toplevel) -> None:
+        """Under an answer: "Works" / "Does not work", or what the person said already."""
+        for w in line.winfo_children():
+            w.destroy()
+
+        def text(s: str, color: str) -> None:
+            tk.Label(line, text=s, bg=CARD, fg=color, font=(FONT, 9)).pack(side="left")
+
+        if a["verdict"]:
+            good = a["verdict"] == report.WORKS
+            text(t("Ты ответил: работает. Спасибо!", "You said: works. Thank you!") if good else
+                 t("Ты ответил: не работает. Ответ придёт сюда.",
+                   "You said: does not work. The answer will come here."), GREEN if good else AMBER)
+            return
+
+        def works() -> None:
+            for w in line.winfo_children():
+                w.destroy()
+            text(t("Отправляю…", "Sending…"), MUTED)
+
+            def work() -> None:
+                try:
+                    report.works(a["number"])
+                    a["verdict"] = report.WORKS
+                    self.log(f"Said that it works, under report #{a['number']}")
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"Report #{a['number']}: not sent ({e})")
+
+                def done() -> None:
+                    if not line.winfo_exists():
+                        return
+                    self._verdict(line, a, win)
+                    if not a["verdict"]:
+                        text(t("   Нет связи с GitHub", "   No connection to GitHub"), AMBER)
+                self.ui(done)
+            threading.Thread(target=work, daemon=True).start()
+
+        def fails() -> None:
+            win.destroy()
+            self._report(a)
+        for caption, command, color in ((t("Работает", "Works"), works, GREEN),
+                                        (t("Не работает", "Does not work"), fails, AMBER)):
+            lb = self._link(line, caption, command, size=10, color=color)
+            lb.configure(bg=CARD)
+            lb.pack(side="left", padx=(0, self.px(16)))
+
     # ------------------------------------------------------------------ actions
-    def _report(self) -> None:
-        """A small window: what happens, in the person's words (may stay empty), and Send. The journal goes with it."""
+    def _report(self, answer: dict | None = None) -> None:
+        """A small window: what happens, in the person's words (may stay empty), and Send. The journal goes with it.
+        With an answer it goes under that report as "still does not work"."""
         if getattr(self, "_report_win", None) is not None and self._report_win.winfo_exists():
             self._report_win.lift()
             return
@@ -729,7 +779,7 @@ class Window(tk.Tk):
                              "The program's journal goes with it, without your Windows user name."),
                  bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
                  wraplength=self.px(330)).pack(fill="x")
-        if self.answers:
+        if self.answers and not answer:
             self._link(win, t("Ответы на прошлые отчёты", "Answers to earlier reports"), self._show_answers,
                        size=9, color=ACCENT_HI).pack(anchor="w", pady=(self.px(6), 0))
         btn = BigButton(win, self, lambda: None)
@@ -743,11 +793,13 @@ class Window(tk.Tk):
 
             def work() -> None:
                 try:
-                    result = report.send(self.log_path, note)
+                    result = report.send(self.log_path, note, answer["number"] if answer else None)
                 except Exception as e:  # noqa: BLE001
                     result = f"failed: {e!r}"
                 self.log("Report: " + result)
                 sent = result.startswith("sent")
+                if sent and answer:
+                    answer["verdict"] = report.FAILS
 
                 def done() -> None:
                     if win.winfo_exists():

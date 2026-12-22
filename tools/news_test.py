@@ -75,7 +75,7 @@ asked = []
 def get(url, token):
     asked.append(url)
     n = url.split("/issues/")[1].split("/")[0]
-    if GH[n] is None:
+    if GH.get(n) is None:
         raise urllib.error.HTTPError(url, 404, "gone", None, None)
     state, texts = GH[n]
     if "/comments" in url:
@@ -94,6 +94,23 @@ GH["6"][1].append("And one more thing.")
 check(report.answers(journal)[0]["new"], "a second answer is new")
 report._remember(9)
 check(set(json.load(open(report.REPORTS_FILE))) >= {"6", "9"}, "a report sent now is remembered")
+posted = []
+report._post = lambda url, data, token: posted.append((url, data["body"])) or {"number": 10}
+report.works(6)
+check(posted[-1][0].endswith("/issues/6/comments") and "works now" in posted[-1][1], "Works: a comment under the report")
+GH["6"][1].append(posted[-1][1])
+report.mark_read(got, journal)
+a = report.answers(journal)[0]
+check(a["verdict"] == report.WORKS and posted[-1][1] not in a["answers"], "the person's own word is no answer to them")
+result = report.send(journal, "black again", 6)
+check(result == "sent #6" and posted[-1][0].endswith("/issues/6/comments") and "black again" in posted[-1][1]
+      and "Journal" in posted[-1][1], "Does not work: the note and the journal under the same report")
+GH["6"][1].append(posted[-1][1])
+check(report.answers(journal)[0]["verdict"] == report.FAILS, "the last word counts")
+GH["6"][1].append("Try 1.2.2.")
+a = report.answers(journal)[0]
+check(a["new"] and a["verdict"] == "" and a["answers"][-1] == "Try 1.2.2.", "a new answer is new and asks again")
+check(report.send(journal, "x") == "sent #10" and posted[-1][0].endswith("/issues"), "a new report is still an issue")
 report._token = lambda: ""
 asked.clear()
 check(report.answers(journal) == [] and not asked, "a build without the key asks nothing")

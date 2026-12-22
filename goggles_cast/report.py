@@ -5,7 +5,9 @@ build.ps1; never in the source). The user's name and profile folder are taken ou
 Without the token or without internet the report is saved on the Desktop instead.
 
 The answers come back the same way: the numbers of the reports sent from this PC are kept in reports.json (and read from
-the journal, where versions before 1.2.0 left them), and answers() asks GitHub for the comments under those."""
+the journal, where versions before 1.2.0 left them), and answers() asks GitHub for the comments under those. Under an answer the person says "works" or "does not work"
+(reply()): a comment under the same report. Everything is written with the one built-in account, so what comes from the
+app starts with FROM_APP; that is how the person's words and the project's answers are told apart."""
 from __future__ import annotations
 
 import json
@@ -23,6 +25,8 @@ KEEP = 20             # reports asked about, the newest
 REPORTS_API = "https://api.github.com/repos/baldden/goggles-cast-reports/issues"
 BODY_MAX = 60000      # GitHub takes 65536 characters in an issue body
 JOURNAL_LINES = 400
+FROM_APP = "**From the app:** "
+WORKS, FAILS = "works now", "still does not work"
 
 
 def _token() -> str:
@@ -127,19 +131,23 @@ def answers(journal_path: str) -> list[dict]:
     for number, read in reversed(list(mine(journal_path).items() if token else [])):
         try:
             issue = _get(f"{REPORTS_API}/{number}", token)
-            texts = [c.get("body") or "" for c in _get(f"{REPORTS_API}/{number}/comments?per_page=100", token)] \
+            said_all = [c.get("body") or "" for c in _get(f"{REPORTS_API}/{number}/comments?per_page=100", token)] \
                 if issue.get("comments") else []
         except urllib.error.HTTPError as e:
             if e.code in (404, 410):   # deleted
                 continue
             raise
+        texts = [x for x in said_all if not x.startswith(FROM_APP)]
         if not texts:
             continue
+        last = said_all[-1]   # the person's own word, when nothing was answered after it
         said = re.search(r"\*\*What the person says:\*\* (.*)", issue.get("body") or "")
         out.append({"number": int(number), "said": said.group(1).strip() if said else "", "answers": texts,
                     "date": str(issue.get("created_at", ""))[:10],
                     "closed": issue.get("state") == "closed" and issue.get("state_reason") == "completed",
-                    "new": len(texts) > read})
+                    "new": len(texts) > read,
+                    "verdict": "" if not last.startswith(FROM_APP) else
+                    WORKS if last.startswith(FROM_APP + WORKS) else FAILS})
     return out
 
 
@@ -150,21 +158,31 @@ def mark_read(shown: list[dict], journal_path: str) -> None:
     _store(known)
 
 
-def send(journal_path: str, note: str = "") -> str:
-    """Sends the report. Returns how it went, in words for the window: the issue's number, or where the file is."""
+def _post(url: str, data: dict, token: str) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(data).encode(), method="POST", headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "User-Agent": f"GogglesCast/{__version__}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def works(number: int) -> None:
+    """One click under an answer: it works now. Raises OSError when it could not be sent."""
+    _post(f"{REPORTS_API}/{number}/comments", {"body": f"{FROM_APP}{WORKS} (Goggles Cast {__version__})"}, _token())
+
+
+def send(journal_path: str, note: str = "", number: int | None = None) -> str:
+    """Sends the report, or with a number "still does not work" with the note and the journal under that report.
+    Returns how it went, in words for the window: the issue's number, or where the file is."""
     title, body = build(journal_path, note)
     token = _token()
     if token:
-        req = urllib.request.Request(REPORTS_API, data=json.dumps({"title": title, "body": body}).encode(),
-                                     method="POST", headers={
-                                         "Authorization": "Bearer " + token,
-                                         "Accept": "application/vnd.github+json",
-                                         "User-Agent": f"GogglesCast/{__version__}",
-                                         "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
-                number = json.load(r).get("number")
-            _remember(number)
+            if number:
+                _post(f"{REPORTS_API}/{number}/comments", {"body": f"{FROM_APP}{FAILS}\n\n{body}"}, token)
+            else:
+                number = _post(REPORTS_API, {"title": title, "body": body}, token).get("number")
+                _remember(number)
             return f"sent #{number}"
         except (urllib.error.URLError, OSError, ValueError) as e:
             why = f"not sent ({e})"

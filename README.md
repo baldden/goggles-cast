@@ -26,7 +26,7 @@ For the stream the main monitor switches to 1920x1080 at the goggles' refresh ra
 
 The bitrate is set by itself to the most the goggles take over USB: 24 Mbit/s at 60 Hz, 32 Mbit/s at 100 Hz. A log is written to `stats\journal.txt` next to the program. If something does not work, press **Report a problem** in the window, write a line about what you see and press Send: the log goes to the developer (without your Windows user name), no account needed.
 
-When the report is answered, "Your report was answered" appears in the window: click it to read the answer.
+When the report is answered, "Your report was answered" appears in the window: click it to read the answer. Under it press **Works** or **Does not work**: that goes to the same report.
 
 **Updates.** When a newer version is out, the window says so. Click **Update**: it downloads the installer from this repository's Releases, checks its SHA-256, installs over the old version and starts again, with your settings kept. Nothing is downloaded before that click. (Versions before 1.2.0 have no such button: install 1.2.0 by hand once.)
 
