@@ -26,6 +26,12 @@ For the stream the main monitor switches to 1920x1080 at the goggles' refresh ra
 
 The bitrate is set by itself to the most the goggles take over USB: 24 Mbit/s at 60 Hz, 32 Mbit/s at 100 Hz. A log is written to `stats\journal.txt` next to the program. If something does not work, press **Report a problem** in the window, write a line about what you see and press Send: the log goes to the developer (without your Windows user name), no account needed.
 
+When the report is answered, "Your report was answered" appears in the window: click it to read the answer.
+
+**Updates.** When a newer version is out, the window says so. Click **Update**: it downloads the installer from this repository's Releases, checks its SHA-256, installs over the old version and starts again, with your settings kept. Nothing is downloaded before that click. (Versions before 1.2.0 have no such button: install 1.2.0 by hand once.)
+
+**Laptops with two graphics cards:** from 1.2.0 the program asks Windows for the screen on the card it is wired to. Not tested on such a laptop yet: if Start fails there, please report it.
+
 ## Over Wi-Fi
 
 **Needs HaloOS on the goggles.** Over Wi-Fi the goggles do not receive in DJI Virtual Flight: that is a USB-only mode
@@ -84,7 +90,8 @@ The code was written by an AI, **Claude Opus 5.5** (Anthropic), in Claude Code, 
 Written for this project:
 
 - The protocol of DJI Virtual Flight with the goggles: session, heartbeats, simulator mode, video packet framing. Worked out from DJI's Virtual Flight app.
-- The USB link to the goggles (`native/goggles_usb.h`), written in C++, and the window application.
+- The USB link to the goggles (`native/goggles_usb.h`), written in C++, and the window application. Checked by `native/usb_link_test.cpp` (run by the
+  build) against a stand-in for the goggles.
 - The Wi-Fi link (`native/goggles_vrx.h`, `goggles_cast/wifigoggles.py`): the VRX1 datagram format, the control
   protocol and the search for the goggles on the network, worked out by reading HaloOS's own `mdc_inject` and
   `halo_fpvos.sh`. Checked on the loopback by `native/vrx_framing_test.cpp` (run by the build) and end to end by

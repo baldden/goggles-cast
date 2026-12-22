@@ -63,8 +63,10 @@ static struct {
   char *(*strerror)();
 } lib;
 
+static int lib_state = 0;   // 0 not tried, 1 loaded, -1 missing (usb_link_test.cpp puts its own functions in lib)
+
 static bool load() {
-  static int state = 0;   // 0 not tried, 1 loaded, -1 missing
+  int &state = lib_state;
   if (state) return state > 0;
   wchar_t path[MAX_PATH];
   GetSystemDirectoryW(path, MAX_PATH);
@@ -175,6 +177,8 @@ class Link {
   // the reader thread only
   int state_ = 0;                         // 0 heartbeat, 1 identity, 2 simulator mode, 3 ready
   int64_t next_hb_ = 0, last_ack_ = 0;
+  int64_t ask_at_ = 0;                    // when to ask for simulator mode (again), 0 = not
+  bool said_on_ = false;                  // "already on" is written once per handshake, not at every asking
 
   uint16_t next_seq() {   // video and control share it, never reusing one still waiting for a reply
     for (int i = 0; i < 65536; ++i) {
@@ -214,7 +218,7 @@ class Link {
       fflush(stderr);
     }
     std::lock_guard<std::mutex> l(m_);
-    state_ = 0; next_hb_ = 0; last_ack_ = 0;
+    state_ = 0; next_hb_ = 0; last_ack_ = 0; ask_at_ = 0; said_on_ = false;
     pending_.clear();
     resync_ = true;
   }
@@ -233,7 +237,8 @@ class Link {
         if (now - p.sent < half) { ++it; continue; }
         if (p.set == 0x00 && p.id == 0x00) { it = pending_.erase(it); continue; }   // the next heartbeat replaces it
         if (p.tries >= 3) {
-          sim_ignored |= p.set == 0x0B && p.id == 0x1A;
+          // while video goes, an unanswered asking changes nothing: the next one comes in 3 s
+          sim_ignored |= p.set == 0x0B && p.id == 0x1A && state_ == 2;
           it = pending_.erase(it);
           continue;
         }
@@ -251,12 +256,38 @@ class Link {
       restart("simulator mode not answered");
       return;
     }
+    if (ask_at_ && now >= ask_at_ && state_ >= 2) ask_simulator(now);
     if (now >= next_hb_) {
       static const uint8_t hb[] = {0, 0, 0x20, 0, 0, 0};
       next_hb_ = now + half;
       request(0x00, 0x00, 0, hb, sizeof hb, now);
     }
   }
+
+  // DeviceBaseGlass::SetSimMode: enter (1), simulator mode (1). Asked again every 3 s while video goes: the goggles
+  // answer d6 and change nothing while the mode is on (see SIM_ALREADY_ON), and switch it on again when they have left
+  // it - Virtual Flight closed and opened again left them black until Stop and Start.
+  void ask_simulator(int64_t now) {
+    static const uint8_t sim[] = {1, 1, 0, 0};
+    ask_at_ = state_ == 3 ? now + 3 * g_freq : 0;
+    request(0x0B, 0x1A, 0, sim, sizeof sim, now);
+  }
+
+  void video_on() {
+    state_ = 3;
+    resync_ = true;
+    g_want_key = true;   // the goggles' decoder starts at a key frame
+    ready = true;
+  }
+
+  // The goggles' own code (libapp_util.so, SimulatorManager::processSimulatorModeSet, Goggles 2): "enter" is answered
+  // d6 when their state is 2, simulator mode already on, and nothing else is done. They leave the mode only after five
+  // of their 0.5 s checks without a heartbeat (monitorStateCallback). So a capture that starts within 2.5 s of the last
+  // one - after a full-screen game took the screen, after a bitrate step - finds the mode on: its heartbeats keep it on
+  // and every "enter" is d6. Until 1.1.1 that reply was the end of it: no video was ever sent, the goggles kept the last
+  // picture until Stop and Start (reports 6, 7, 9-14). The mode is on, so video goes at once; their stream receiver
+  // (libMediaSimulatorLinker.so) takes a new chunk counter as it is.
+  static constexpr uint8_t SIM_ALREADY_ON = 0xD6;
 
   // session.py receive(): a reply counts when it matches a waiting request's sequence, command and route
   void on_packet(const uint8_t *p, size_t len, int64_t now) {
@@ -273,7 +304,24 @@ class Link {
     }
     const uint8_t *pl = p + 11;
     const size_t n = len - V1_OVERHEAD;
+    if (set == 0x0B && id == 0x1A && n && pl[0] == SIM_ALREADY_ON && state_ >= 2) {
+      if (!said_on_ && state_ == 2) {
+        fprintf(stderr, "usb: simulator mode is on already (status d6)\n");
+        said_on_ = true;
+      }
+      if (state_ == 2) {
+        video_on();
+        ask_at_ = now + g_freq;   // d6 is their answer to a failed switch too: ask again soon
+        fprintf(stderr, "usb: ready, video to the goggles\n");
+        fflush(stderr);
+      }
+      return;
+    }
     if (!n || pl[0] != 0) {
+      if (state_ == 1 || state_ == 2) {   // no answer to build on: the handshake again rather than a link stuck here
+        if (set == 0x0B) ask_at_ = now + g_freq / 2;
+        else if (id == 0xFF) state_ = 0;   // the next heartbeat's answer asks for the identity again
+      }
       fprintf(stderr, "usb: the goggles rejected %02x/%02x (status %02x)\n", set, id, n ? pl[0] : 0xFF);
       fflush(stderr);
       return;
@@ -290,14 +338,13 @@ class Link {
       fprintf(stderr, "usb: goggles '%s'\n", model.c_str());
       fflush(stderr);
       state_ = 2;
-      static const uint8_t sim[] = {1, 1, 0, 0};
-      request(0x0B, 0x1A, 0, sim, sizeof sim, now);
-    } else if (set == 0x0B && id == 0x1A && state_ == 2) {
-      state_ = 3;
-      resync_ = true;
-      g_want_key = true;   // the goggles' decoder starts at a key frame
-      ready = true;
-      fprintf(stderr, "usb: ready, video to the goggles\n");
+      ask_simulator(now);
+    } else if (set == 0x0B && id == 0x1A && state_ >= 2) {
+      const bool again = state_ == 3;
+      video_on();
+      ask_at_ = now + 3 * g_freq;
+      fprintf(stderr, again ? "usb: the goggles had left simulator mode: on again\n"
+                            : "usb: ready, video to the goggles\n");
       fflush(stderr);
     }
   }

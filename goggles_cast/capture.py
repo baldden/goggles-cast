@@ -9,8 +9,10 @@ import threading
 import time
 
 from . import app_dir
+from .i18n import t
 
 CREATE_NO_WINDOW = 0x08000000
+BLOCKED = (4551, 1260)   # ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (Smart App Control), blocked by group policy
 
 
 def exe_path() -> str | None:
@@ -47,8 +49,19 @@ class Capture:
                 "--encoder", "auto", "--transport", self.transport, "--codec", self.codec]
         if self.transport == "udp":
             args += ["--host", self.host, "--port", str(self.port)]
-        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                     bufsize=0, cwd=os.path.dirname(exe), creationflags=CREATE_NO_WINDOW)
+        try:
+            self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE, bufsize=0, cwd=os.path.dirname(exe),
+                                         creationflags=CREATE_NO_WINDOW)
+        except OSError as e:
+            if getattr(e, "winerror", None) in BLOCKED:   # report 12
+                self.log(f"capture: blocked by Windows ({e})")
+                raise RuntimeError(t(
+                    "Windows не дал запустить программу захвата gcast_capture.exe: её заблокировало интеллектуальное "
+                    "управление приложениями (у программы нет цифровой подписи) или политика этого ПК.",
+                    "Windows did not let the capture program gcast_capture.exe start: Smart App Control (the program "
+                    "is not signed) or a policy of this PC blocked it.")) from e
+            raise
         threading.Thread(target=self._read_err, daemon=True).start()
         time.sleep(wait)
         if not self.alive():
@@ -79,6 +92,16 @@ class Capture:
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def set_bitrate(self, mbps: float) -> bool:
+        """Another bitrate from the next frame on; the program and its link to the goggles go on."""
+        try:
+            self.proc.stdin.write(f"B{mbps:g}\n".encode())
+            self.proc.stdin.flush()
+        except (AttributeError, OSError, ValueError):
+            return False
+        self.mbps = mbps
+        return True
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:

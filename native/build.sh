@@ -16,6 +16,9 @@ g++ -O2 -municode -mwindows -o present_test.exe present_test.cpp -ld3d11 -ldxgi 
 # goggles_vrx.h on the loopback: a second of sockets, and it fails the build when the Wi-Fi route's framing is wrong
 g++ -O1 -std=c++17 -o vrx_framing_test.exe vrx_framing_test.cpp -lws2_32 $STATIC
 ./vrx_framing_test.exe
+# goggles_usb.h against goggles made of the real ones' logic: starting again, Virtual Flight closed and opened
+g++ -O1 -std=c++17 -o usb_link_test.exe usb_link_test.cpp -lwinmm $STATIC
+./usb_link_test.exe 2>/dev/null
 rm -rf dist && mkdir -p dist
 cp gcast_capture.exe LICENSE.apollo dist/
 cp -r shaders dist/

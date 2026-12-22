@@ -14,12 +14,14 @@ import ipaddress
 import json
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import font as tkfont
 
-from . import app_dir, display, i18n, report, usbgoggles, wifigoggles
+from . import __version__, app_dir, display, i18n, report, updates, usbgoggles, wifigoggles
 from .capture import exe_path
 from .i18n import t
 from .stream import Stream
@@ -34,6 +36,7 @@ CODECS = ("h264", "h265")
 from .usbgoggles import MAX_MBPS   # the bitrate: always the most the goggles take over USB at the rate
 WIDTH = 290               # the window, in screen points at 100 % scaling: compact, so it fits any screen
 CAPTION = 64              # the caption column
+NEWS_EVERY = 6 * 3600     # seconds between the looks for a newer version and for answers to this PC's reports
 
 # colours: one dark theme, one accent
 BG, CARD, CHIP, LINE = "#0f1115", "#181b21", "#22262e", "#2c313b"
@@ -188,6 +191,9 @@ class Window(tk.Tk):
         self.capture_ok = exe_path() is not None
         self.uiq: queue.Queue = queue.Queue()
         self._closing = False
+        self.update_info: dict | None = None   # a newer version on GitHub (updates.find)
+        self.update_text = ""                  # what the update does now, instead of the offer
+        self.answers: list[dict] = []          # answered reports of this PC (report.answers)
         os.makedirs(os.path.join(app_dir(), "stats"), exist_ok=True)
         self.log_path = os.path.join(app_dir(), "stats", "journal.txt")
         if display.restore_if_left():   # the last stream ended without Stop: the monitor back in the user's mode
@@ -205,6 +211,7 @@ class Window(tk.Tk):
                        t("Переустанови Goggles Cast.", "Reinstall Goggles Cast."), RED)
         threading.Thread(target=self._detect_loop, daemon=True).start()
         threading.Thread(target=self._hotkey_loop, daemon=True).start()
+        threading.Thread(target=self._news_loop, daemon=True).start()
 
     def px(self, n: float) -> int:
         return int(round(n * self.dpi / 96))
@@ -235,6 +242,7 @@ class Window(tk.Tk):
         head = tk.Frame(root, bg=BG)
         head.grid(row=0, column=0, columnspan=2, sticky="ew")
         tk.Label(head, text="Goggles Cast", bg=BG, fg=TEXT, font=(FONT, 12, "bold")).pack(side="left")
+        tk.Label(head, text=__version__, bg=BG, fg=DIM, font=(FONT, 8)).pack(side="left", padx=(self.px(6), 0))
         self.btn_lang = self._link(head, {"ru": "RU", "en": "EN"}.get(i18n.lang(), "EN"), self._lang_changed, size=9)
         self.btn_lang.pack(side="right")
 
@@ -322,8 +330,14 @@ class Window(tk.Tk):
         self.btn = BigButton(root, self, self._toggle)
         self.btn.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(self.px(8), 0))
         self.btn.set(t("Старт", "Start"), "off")
+        # news, each a line to click, there only when there is something: a newer version, an answer to a report
+        self.lnk_update = self._link(root, "", self._update, size=9, color=ACCENT_HI)
+        self.lnk_update.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(self.px(6), 0))
+        self.lnk_answer = self._link(root, "", self._show_answers, size=9, color=ACCENT_HI)
+        self.lnk_answer.grid(row=row + 2, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+        self._show_news()
         foot = tk.Frame(root, bg=BG)
-        foot.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(self.px(4), 0))
+        foot.grid(row=row + 3, column=0, columnspan=2, sticky="ew", pady=(self.px(4), 0))
         tk.Label(foot, text=t("Ctrl+Alt+End — стоп", "Ctrl+Alt+End stops it"), bg=BG, fg=DIM, font=(FONT, 8)
                  ).pack(side="left")
         self._link(foot, t("Сообщить о проблеме", "Report a problem"), self._report, size=8).pack(side="right")
@@ -414,11 +428,11 @@ class Window(tk.Tk):
         """A setting's control, right of its caption."""
         widget.grid(row=row, column=1, sticky="ew", pady=(self.px(5), 0))
 
-    def _link(self, parent, text: str, command, size: int = 10) -> tk.Label:
-        lb = tk.Label(parent, text=text, bg=BG, fg=MUTED, font=(FONT, size), cursor="hand2")
+    def _link(self, parent, text: str, command, size: int = 10, color: str = MUTED) -> tk.Label:
+        lb = tk.Label(parent, text=text, bg=BG, fg=color, font=(FONT, size), cursor="hand2")
         lb.bind("<Button-1>", lambda e: command())
         lb.bind("<Enter>", lambda e: lb.configure(fg=TEXT))
-        lb.bind("<Leave>", lambda e: lb.configure(fg=MUTED))
+        lb.bind("<Leave>", lambda e: lb.configure(fg=color))
         return lb
 
     def _dark_title_bar(self) -> None:
@@ -496,6 +510,7 @@ class Window(tk.Tk):
         free = self.session is None
         for seg in (self.seg_hz, self.seg_tx, self.seg_codec):
             seg.set_enabled(free)
+        self._show_news()
         self.ent_host.configure(state="normal" if free else "disabled")
 
     def _save(self) -> None:
@@ -600,6 +615,99 @@ class Window(tk.Tk):
                  "3. Pick fpvOS in the aircraft list.\n"
                  "DJI's \"Wireless streaming\" screen turns the goggles' Wi-Fi off: step 2 again after it.")
 
+    # ------------------------------------------------------------------ news: a newer version, answers to reports
+    def _news_loop(self) -> None:
+        """Soon after the start and every few hours: what GitHub has for this PC. No connection is no news."""
+        time.sleep(3)
+        while not self._closing:
+            try:
+                found = updates.find()
+                if found and (self.update_info or {}).get("version") != found["version"]:
+                    self.log(f"A newer version is out: {found['version']}")
+                self.update_info = found
+            except Exception as e:  # noqa: BLE001
+                self.log(f"Looking for a newer version: {e}")
+            try:
+                self.answers = report.answers(self.log_path)
+                if any(a["new"] for a in self.answers):
+                    self.log("Answers to reports: " + ", ".join(f"#{a['number']}" for a in self.answers if a["new"]))
+            except Exception as e:  # noqa: BLE001
+                self.log(f"Looking for answers to reports: {e}")
+            self.ui(self._show_news)
+            time.sleep(NEWS_EVERY)
+
+    def _show_news(self) -> None:
+        text = self.update_text
+        if not text and self.update_info and self.session is None:   # not during a stream
+            text = t(f"Вышла версия {self.update_info['version']} · Обновить",
+                     f"Version {self.update_info['version']} is out · Update")
+        self.lnk_update.configure(text=text)
+        self.lnk_update.grid() if text else self.lnk_update.grid_remove()
+        new = sum(a["new"] for a in self.answers)
+        self.lnk_answer.configure(text=t("Ответ на твой отчёт · Прочитать", "Your report was answered · Read"))
+        self.lnk_answer.grid() if new else self.lnk_answer.grid_remove()
+
+    def _update(self) -> None:
+        """One click: download the installer, check it, run it; it closes nothing by itself, so the program ends here and
+        the installer starts the new one."""
+        if self.update_text or not self.update_info or self.session is not None:
+            return
+        if not getattr(sys, "frozen", False):   # run from source: there is nothing to replace
+            webbrowser.open("https://github.com/baldden/goggles-cast/releases/latest")
+            return
+        info = self.update_info
+
+        def say(text: str) -> None:
+            self.update_text = text
+            self.ui(self._show_news)
+
+        def work() -> None:
+            try:
+                self.log(f"Update to {info['version']}: downloading")
+                path = updates.download(info, lambda share: say(t("Скачиваю обновление", "Downloading the update")
+                                                                 + f" {share:.0%}"))
+                if self.session is not None:   # a stream was started meanwhile: not under it
+                    say("")
+                    return
+                say(t("Устанавливаю…", "Installing…"))
+                updates.install(path, i18n.lang())
+                self.log("Update: the installer runs, closing")
+                self.ui(self._on_close)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"Update failed: {e}")
+                say("")
+                self._show(t("Обновление не установилось", "The update did not install"), str(e), AMBER)
+        say(t("Скачиваю обновление…", "Downloading the update…"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_answers(self) -> None:
+        """The reports sent from this PC with their answers, in one window."""
+        shown = self.answers
+        if not shown:
+            return
+        win = tk.Toplevel(self, bg=BG, padx=self.px(16), pady=self.px(14))
+        win.title(t("Ответы на твои отчёты", "Answers to your reports"))
+        win.resizable(False, False)
+        win.transient(self)
+        box = tk.Text(win, width=52, height=min(20, 3 + 4 * len(shown)), bg=CARD, fg=TEXT, relief="flat",
+                      font=(FONT, 10), wrap="word", padx=self.px(10), pady=self.px(8))
+        box.pack(fill="both")
+        box.tag_configure("head", foreground=MUTED, font=(FONT, 9))
+        box.tag_configure("said", foreground=MUTED)
+        for i, a in enumerate(shown):
+            fixed = t(" · исправлено", " · fixed") if a["closed"] else ""
+            box.insert("end", ("\n\n" if i else "") + t("Отчёт", "Report") + f" {a['date']}{fixed}\n", "head")
+            if a["said"] and a["said"] != "(nothing written)":
+                box.insert("end", f"«{a['said']}»\n", "said")
+            box.insert("end", "\n\n".join(x.strip() for x in a["answers"]))
+        box.configure(state="disabled")
+        report.mark_read(shown, self.log_path)
+        for a in shown:
+            a["new"] = False
+        self._show_news()
+        win.update_idletasks()
+        win.geometry(f"+{max(0, self.winfo_x() - self.px(60))}+{self.winfo_y() + self.px(60)}")
+
     # ------------------------------------------------------------------ actions
     def _report(self) -> None:
         """A small window: what happens, in the person's words (may stay empty), and Send. The journal goes with it."""
@@ -621,6 +729,9 @@ class Window(tk.Tk):
                              "The program's journal goes with it, without your Windows user name."),
                  bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", justify="left",
                  wraplength=self.px(330)).pack(fill="x")
+        if self.answers:
+            self._link(win, t("Ответы на прошлые отчёты", "Answers to earlier reports"), self._show_answers,
+                       size=9, color=ACCENT_HI).pack(anchor="w", pady=(self.px(6), 0))
         btn = BigButton(win, self, lambda: None)
         btn.pack(fill="x", pady=(self.px(12), 0))
         btn.set(t("Отправить", "Send"), "go")
@@ -643,7 +754,8 @@ class Window(tk.Tk):
                         win.destroy()
                     self._show(t("Отчёт отправлен", "Report sent") if sent else t("Отчёт не отправлен",
                                                                                    "Report not sent"),
-                               t("Спасибо!", "Thank you!") if sent else
+                               t("Спасибо! Ответ появится здесь, в программе.",
+                                 "Thank you! The answer will show up here, in the program.") if sent else
                                t("Нет связи с GitHub. Отчёт сохранён на рабочем столе.",
                                  "No connection to GitHub. The report is saved on the Desktop."),
                                GREEN if sent else AMBER)
@@ -775,6 +887,5 @@ def main() -> None:
     app.mainloop()
     if getattr(app, "restart", False):   # a new language: the same program again, after this one let go of its hotkeys
         import subprocess
-        import sys
         args = [sys.executable] + sys.argv[1:] if getattr(sys, "frozen", False) else [sys.executable, "-m", "goggles_cast"] + sys.argv[1:]
         subprocess.Popen(args, cwd=os.getcwd())

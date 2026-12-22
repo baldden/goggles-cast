@@ -5,8 +5,8 @@ Wi-Fi, everything back at stop().
 While it runs, a watcher (once a second):
 - starts the capture again when it ends by itself (exit code 3: Windows took the screen away, after a mode change, a
   full-screen game, the UAC prompt; 1.0.0 left it stopped and the goggles black);
-- steps the bitrate down when frames still come out too big for the goggles (they are dropped, not sent); only on
-  the USB route, where an over-large frame is what freezes them - over Wi-Fi no size breaks anything;
+- steps the bitrate down, with the capture running on, when frames still come out too big for the goggles (they are
+  dropped, not sent); only on the USB route, where an over-large frame is what freezes them - over Wi-Fi no size breaks anything;
 - writes what goes to the goggles into the journal every 5 seconds."""
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from . import display, usbgoggles, wifigoggles
 from .capture import Capture
 from .i18n import t
 
-RESTARTS_PER_MINUTE = 5   # more than this and the stream gives up with a message
+# A game may change the monitor's mode several times while it loads, and a UAC prompt keeps the screen for as long as it
+# is up: a pause between the starts from the fourth in a minute on, and only after many the stream gives up.
+QUICK_RESTARTS, RESTARTS_PER_MINUTE, RESTART_PAUSE = 3, 15, 2.0
 OVERSIZE_SECONDS = 3      # seconds in a row with too-big frames before the bitrate steps down
 STEP_MBPS, MIN_MBPS = 4, 12
 SUMMARY_EVERY = 5.0
@@ -81,9 +83,12 @@ class Stream:
     def _launch(self) -> None:
         cap = Capture(self.hz, self.mbps, self.link.on_line, self.log, transport=self.transport, host=self.host,
                       port=wifigoggles.PORT, codec=self.codec)
-        cap.start()
-        with self._lock:
+        with self._lock:   # known before it runs: a Stop while it starts ends it
             self.capture = cap
+        cap.start()
+        if self._stop.is_set():
+            cap.stop()
+            return
         where = "USB" if self.transport == "usb" else f"Wi-Fi {self.host}:{wifigoggles.PORT}"
         self.log(f"Streaming {self.hz} Hz, {self.mbps:g} Mbit/s, {self.codec}, {where}, "
                  f"encoder {cap.encoder or '?'}")
@@ -95,7 +100,7 @@ class Stream:
         sent = oversize = 0
         biggest = 0
         seen = 0.0   # the status line already counted
-        while not self._stop.wait(1.0):
+        while not self._stop.wait(0.2):   # a capture that ended is started again at once; status comes once a second
             cap = self.capture
             if cap is None:
                 continue
@@ -111,6 +116,8 @@ class Stream:
                     return
                 self.log(f"Capture ended (code {code}): starting it again. Last lines: {' | '.join(cap.tail[-3:])}")
                 self.link.state = "connected"
+                if len(restarts) > QUICK_RESTARTS and self._stop.wait(RESTART_PAUSE):
+                    return
                 try:
                     self._launch()
                 except Exception as e:  # noqa: BLE001
@@ -130,11 +137,7 @@ class Stream:
                 self.mbps -= STEP_MBPS
                 oversize_run = 0
                 self.log(f"Frames too big for the goggles for {OVERSIZE_SECONDS} s: bitrate down to {self.mbps:g} Mbit/s")
-                cap.stop()
-                try:
-                    self._launch()
-                except Exception as e:  # noqa: BLE001
-                    self.log(f"Capture restart failed: {e}")
+                cap.set_bitrate(self.mbps)
                 continue
             now = time.time()
             if now - last_summary >= SUMMARY_EVERY:

@@ -2,7 +2,10 @@
 journal go to the project as an issue in a private reports repository. One button, no account: the program creates
 the issue itself with a token that can only create issues there (written into the program when it is built, see
 build.ps1; never in the source). The user's name and profile folder are taken out of the text first.
-Without the token or without internet the report is saved on the Desktop instead."""
+Without the token or without internet the report is saved on the Desktop instead.
+
+The answers come back the same way: the numbers of the reports sent from this PC are kept in reports.json (and read from
+the journal, where versions before 1.2.0 left them), and answers() asks GitHub for the comments under those."""
 from __future__ import annotations
 
 import json
@@ -13,8 +16,10 @@ import time
 import urllib.error
 import urllib.request
 
-from . import __version__, display
+from . import __version__, app_dir, display
 
+REPORTS_FILE = os.path.join(app_dir(), "reports.json")   # {"12": how many comments were read, ...}
+KEEP = 20             # reports asked about, the newest
 REPORTS_API = "https://api.github.com/repos/baldden/goggles-cast-reports/issues"
 BODY_MAX = 60000      # GitHub takes 65536 characters in an issue body
 JOURNAL_LINES = 400
@@ -70,6 +75,81 @@ def build(journal_path: str, note: str = "") -> tuple[str, str]:
     return _clean(title), _clean(body)
 
 
+def _load() -> dict[str, int]:
+    try:
+        with open(REPORTS_FILE, encoding="utf-8") as fh:
+            return {str(int(k)): int(v) for k, v in json.load(fh).items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _store(mine: dict[str, int]) -> None:
+    try:
+        with open(REPORTS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(mine, fh)
+    except OSError:
+        pass
+
+
+def _remember(number) -> None:
+    if number:
+        mine = _load()
+        mine.setdefault(str(int(number)), 0)
+        _store(mine)
+
+
+def mine(journal_path: str) -> dict[str, int]:
+    """The reports sent from this PC: number -> comments already read."""
+    known = _load()
+    try:
+        with open(journal_path, encoding="utf-8", errors="replace") as fh:
+            sent = re.findall(r"Report: sent #(\d+)", fh.read())
+    except OSError:
+        sent = []
+    for n in sent:
+        known.setdefault(n, 0)
+    return dict(sorted(known.items(), key=lambda kv: int(kv[0]))[-KEEP:])
+
+
+def _get(url: str, token: str):
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token,
+                                               "Accept": "application/vnd.github+json",
+                                               "User-Agent": f"GogglesCast/{__version__}"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def answers(journal_path: str) -> list[dict]:
+    """The reports of this PC that were answered, newest first: number, what the person wrote, the answers, whether it
+    is closed, and whether there is something not read yet. Raises OSError without a connection."""
+    token = _token()
+    out = []
+    for number, read in reversed(list(mine(journal_path).items() if token else [])):
+        try:
+            issue = _get(f"{REPORTS_API}/{number}", token)
+            texts = [c.get("body") or "" for c in _get(f"{REPORTS_API}/{number}/comments?per_page=100", token)] \
+                if issue.get("comments") else []
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):   # deleted
+                continue
+            raise
+        if not texts:
+            continue
+        said = re.search(r"\*\*What the person says:\*\* (.*)", issue.get("body") or "")
+        out.append({"number": int(number), "said": said.group(1).strip() if said else "", "answers": texts,
+                    "date": str(issue.get("created_at", ""))[:10],
+                    "closed": issue.get("state") == "closed" and issue.get("state_reason") == "completed",
+                    "new": len(texts) > read})
+    return out
+
+
+def mark_read(shown: list[dict], journal_path: str) -> None:
+    known = mine(journal_path)
+    for a in shown:
+        known[str(a["number"])] = len(a["answers"])
+    _store(known)
+
+
 def send(journal_path: str, note: str = "") -> str:
     """Sends the report. Returns how it went, in words for the window: the issue's number, or where the file is."""
     title, body = build(journal_path, note)
@@ -84,6 +164,7 @@ def send(journal_path: str, note: str = "") -> str:
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 number = json.load(r).get("number")
+            _remember(number)
             return f"sent #{number}"
         except (urllib.error.URLError, OSError, ValueError) as e:
             why = f"not sent ({e})"

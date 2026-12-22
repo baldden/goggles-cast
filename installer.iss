@@ -56,11 +56,19 @@ Name: "{userdesktop}\Goggles Cast"; Filename: "{app}\GogglesCast.exe"; Tasks: de
 
 [Run]
 Filename: "{app}\GogglesCast.exe"; Description: "{cm:Launch}"; Flags: nowait postinstall skipifsilent
+; the program's own Update button runs this installer silently with /update=1 (goggles_cast/updates.py): start it again
+Filename: "{app}\GogglesCast.exe"; Flags: nowait; Check: IsUpdate
 
 [UninstallDelete]
 Type: files; Name: "{app}\settings.json"
+Type: files; Name: "{app}\reports.json"
 
 [Code]
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:update|0}') = '1';
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   { the language picked here becomes the program's (goggles_cast/i18n.py reads install_lang once) }

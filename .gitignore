@@ -3,6 +3,8 @@ dist/
 __pycache__/
 *.bak
 settings.json
+reports.json
+native/*_test.exe
 probe_report.json
 autotest_report.json
 selftest.txt
